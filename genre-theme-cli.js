@@ -64,6 +64,12 @@ const FAN_REACTIONS = {
   "major deviation": "This release challenged your audience's expectations.",
 };
 
+const FLEXIBLE_FAN_REACTIONS = {
+  "strong match": "Your audience sees this as part of your range, and it landed cleanly.",
+  "mild deviation": "Your audience appreciated the flexibility in your sound.",
+  "major deviation": "Even this sharp turn felt easier to absorb because your audience expects some range.",
+};
+
 const SCORE_MIN = -5;
 const SCORE_MAX = 5;
 const GENRE_DRIFT_GAIN = 12;
@@ -256,24 +262,60 @@ function rollQuality() {
   };
 }
 
+function softenExpectation(outcome) {
+  if (outcome === "major deviation") {
+    return "mild deviation";
+  }
+
+  return outcome;
+}
+
+function getArtistIdentityDescriptor(dominantGenre, spectrum) {
+  if (spectrum <= -4) {
+    return `${dominantGenre.toLowerCase()} artist with a strongly mainstream identity`;
+  }
+
+  if (spectrum <= -2) {
+    return `${dominantGenre.toLowerCase()} artist with mainstream instincts`;
+  }
+
+  if (spectrum <= 1) {
+    return `genre-bending ${dominantGenre.toLowerCase()} artist`;
+  }
+
+  if (spectrum <= 3) {
+    return `${dominantGenre.toLowerCase()} artist with experimental tendencies`;
+  }
+
+  return `experimental ${dominantGenre.toLowerCase()} act`;
+}
+
 function getExpectation(dominantGenre, songGenre, artistSpectrum, songSpectrum) {
   const sameGenre = dominantGenre === songGenre;
   const spectrumDistance = Math.abs(artistSpectrum - songSpectrum);
+  const isFlexibleMiddle = artistSpectrum >= -1 && artistSpectrum <= 1;
 
-  let outcome = "mild deviation";
+  let baseOutcome = "mild deviation";
 
-  if (!sameGenre && spectrumDistance >= 5) {
-    outcome = "major deviation";
-  } else if (sameGenre && spectrumDistance <= 2) {
-    outcome = "strong match";
+  if (spectrumDistance <= 2) {
+    baseOutcome = sameGenre ? "strong match" : "mild deviation";
+  } else if (spectrumDistance <= 4) {
+    baseOutcome = "mild deviation";
+  } else {
+    baseOutcome = "major deviation";
   }
 
+  const outcome = isFlexibleMiddle ? softenExpectation(baseOutcome) : baseOutcome;
+  const reactionTable = isFlexibleMiddle ? FLEXIBLE_FAN_REACTIONS : FAN_REACTIONS;
+
   return {
+    baseOutcome,
     outcome,
     sameGenre,
     spectrumDistance,
+    isFlexibleMiddle,
     modifier: EXPECTATION_MODIFIERS[outcome],
-    reaction: FAN_REACTIONS[outcome],
+    reaction: reactionTable[outcome],
   };
 }
 
@@ -405,10 +447,14 @@ function printReleaseHistory(releaseHistory) {
 }
 
 function printArtistProfile(artistProfile) {
+  const dominantGenre = getDominantGenre(artistProfile.genreWeights);
+  const identityDescriptor = getArtistIdentityDescriptor(dominantGenre, artistProfile.spectrum);
+
   console.log("\nArtist Profile");
   console.log(`Artist type: ${artistProfile.artistLabel}`);
   console.log(`Fans: ${artistProfile.fans}`);
   console.log(`Genre identity: ${printWeights(artistProfile.genreWeights)}`);
+  console.log(`Artist identity read: ${identityDescriptor}`);
   console.log(`Artist spectrum: ${formatSigned(artistProfile.spectrum)}`);
   console.log(renderSpectrumBar(artistProfile.spectrum));
   printReleaseHistory(artistProfile.releaseHistory);
@@ -432,6 +478,8 @@ function printReleaseResult(result, artistProfile) {
   console.log(`Artist dominant genre before release: ${result.dominantGenreBefore}`);
   console.log(`Artist spectrum before release: ${formatSigned(result.spectrumBefore)}`);
   console.log(renderSpectrumBar(result.spectrumBefore));
+  console.log(`Base expectation tier: ${result.expectation.baseOutcome}`);
+  console.log(`Middle flexibility: ${result.expectation.isFlexibleMiddle ? "active" : "inactive"}`);
   console.log(`Expectation result: ${result.expectation.outcome}`);
   console.log(`Spectrum distance: ${result.expectation.spectrumDistance}`);
   console.log(`Fan change: ${formatSigned(result.fanChange)}`);
@@ -441,6 +489,7 @@ function printReleaseResult(result, artistProfile) {
   console.log(`Updated artist spectrum: ${formatSigned(result.updatedSpectrum)}`);
   console.log(renderSpectrumBar(result.updatedSpectrum));
   console.log(`Current dominant genre: ${result.dominantGenreAfter}`);
+  console.log(`Current identity read: ${getArtistIdentityDescriptor(result.dominantGenreAfter, result.updatedSpectrum)}`);
   printReleaseHistory(artistProfile.releaseHistory);
 }
 
