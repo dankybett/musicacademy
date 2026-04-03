@@ -59,15 +59,16 @@ const EXPECTATION_MODIFIERS = {
 };
 
 const MILD_SUBTYPE_ADJUSTMENTS = {
-  close_mild: { Poor: -1, Decent: 1, Strong: 2, Great: 3 },
+  close_mild: { Poor: -1, Decent: 0, Strong: 2, Great: 4 },
   medium_mild: { Poor: -2, Decent: 0, Strong: 1, Great: 2 },
   risky_mild: { Poor: -4, Decent: -1, Strong: 3, Great: 5 },
 };
 
 const SCORE_MIN = -5;
 const SCORE_MAX = 5;
-const GENRE_GAIN = 10;
-const GENRE_LOSS = 5;
+const GENRE_GAIN = 8;
+const GENRE_LOSS = 4;
+const GENRE_MEMORY_FLOOR = 6;
 const HISTORY_LIMIT = 5;
 
 function clamp(value, min, max) {
@@ -312,13 +313,21 @@ function getExpectation(dominantGenre, songGenre, artistSpectrum, songSpectrum) 
   const sameGenre = dominantGenre === songGenre;
   const spectrumDistance = Math.abs(artistSpectrum - songSpectrum);
   const isFlexibleMiddle = artistSpectrum >= -1 && artistSpectrum <= 1;
+  const artistLeansTowardSong = Math.abs(artistSpectrum - songSpectrum) <= 1;
+  const anchoredCoreMatch = sameGenre && spectrumDistance === 2 && artistSpectrum <= -2 && songSpectrum <= -4;
   let detail = "medium_mild";
   let baseOutcome = "mild deviation";
 
-  if (spectrumDistance <= 2 && sameGenre) {
+  if (sameGenre && spectrumDistance <= 1) {
+    detail = "same_genre_close";
+    baseOutcome = "strong match";
+  } else if (sameGenre && spectrumDistance === 2 && (artistLeansTowardSong || anchoredCoreMatch)) {
     detail = "same_genre_close";
     baseOutcome = "strong match";
   } else if ((!sameGenre && spectrumDistance <= 2) || (sameGenre && spectrumDistance === 3)) {
+    detail = "close_mild";
+    baseOutcome = "mild deviation";
+  } else if (sameGenre && spectrumDistance === 2) {
     detail = "close_mild";
     baseOutcome = "mild deviation";
   } else if ((!sameGenre && spectrumDistance <= 4) || (sameGenre && spectrumDistance === 4)) {
@@ -346,13 +355,19 @@ function getExpectation(dominantGenre, songGenre, artistSpectrum, songSpectrum) 
 
 function normalizeGenreWeights(weights) {
   const genreNames = Object.keys(weights);
-  const total = genreNames.reduce((sum, name) => sum + weights[name], 0);
+  const flooredWeights = {};
+
+  genreNames.forEach((name) => {
+    flooredWeights[name] = Math.max(weights[name], GENRE_MEMORY_FLOOR);
+  });
+
+  const total = genreNames.reduce((sum, name) => sum + flooredWeights[name], 0);
   const normalized = {};
   const remainders = [];
   let assigned = 0;
 
   genreNames.forEach((name) => {
-    const exact = total === 0 ? 100 / genreNames.length : (weights[name] / total) * 100;
+    const exact = total === 0 ? 100 / genreNames.length : (flooredWeights[name] / total) * 100;
     const floored = Math.floor(exact);
     normalized[name] = floored;
     assigned += floored;
