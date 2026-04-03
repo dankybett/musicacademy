@@ -58,6 +58,12 @@ const EXPECTATION_MODIFIERS = {
   "major deviation": -10,
 };
 
+const MILD_SUBTYPE_ADJUSTMENTS = {
+  close_mild: { Poor: -1, Decent: 1, Strong: 2, Great: 3 },
+  medium_mild: { Poor: -2, Decent: 0, Strong: 1, Great: 2 },
+  risky_mild: { Poor: -4, Decent: -1, Strong: 3, Great: 5 },
+};
+
 const SCORE_MIN = -5;
 const SCORE_MAX = 5;
 const GENRE_GAIN = 10;
@@ -306,31 +312,30 @@ function getExpectation(dominantGenre, songGenre, artistSpectrum, songSpectrum) 
   const sameGenre = dominantGenre === songGenre;
   const spectrumDistance = Math.abs(artistSpectrum - songSpectrum);
   const isFlexibleMiddle = artistSpectrum >= -1 && artistSpectrum <= 1;
-  let detail = "off-genre-medium-stretch";
+  let detail = "medium_mild";
   let baseOutcome = "mild deviation";
 
   if (spectrumDistance <= 2 && sameGenre) {
-    detail = "same-genre-close";
+    detail = "same_genre_close";
     baseOutcome = "strong match";
-  } else if (spectrumDistance <= 2 && !sameGenre) {
-    detail = "off-genre-close";
+  } else if ((!sameGenre && spectrumDistance <= 2) || (sameGenre && spectrumDistance === 3)) {
+    detail = "close_mild";
     baseOutcome = "mild deviation";
-  } else if (spectrumDistance <= 4 && sameGenre) {
-    detail = "same-genre-medium-stretch";
-    baseOutcome = "mild deviation";
-  } else if (spectrumDistance <= 4 && !sameGenre) {
-    detail = "off-genre-medium-stretch";
+  } else if ((!sameGenre && spectrumDistance <= 4) || (sameGenre && spectrumDistance === 4)) {
+    detail = "medium_mild";
     baseOutcome = "mild deviation";
   } else {
-    detail = "true-major-deviation";
+    detail = "true_major_deviation";
     baseOutcome = "major deviation";
   }
 
   const outcome = isFlexibleMiddle ? softenExpectation(baseOutcome, detail) : baseOutcome;
+  const subtype = outcome === "mild deviation" && baseOutcome === "major deviation" && isFlexibleMiddle ? "risky_mild" : detail;
 
   return {
     baseOutcome,
     detail,
+    subtype,
     outcome,
     sameGenre,
     spectrumDistance,
@@ -392,6 +397,19 @@ function updateArtistSpectrum(currentSpectrum, songSpectrum) {
   return clamp(Math.round((currentSpectrum * 3 + songSpectrum) / 4), SCORE_MIN, SCORE_MAX);
 }
 
+function getSubtypeAdjustment(expectation, qualityBandLabel) {
+  if (expectation.outcome !== "mild deviation") {
+    return 0;
+  }
+
+  const table = MILD_SUBTYPE_ADJUSTMENTS[expectation.subtype];
+  if (!table) {
+    return 0;
+  }
+
+  return table[qualityBandLabel] ?? 0;
+}
+
 function buildFanReaction(expectation, fanChange) {
   const band = getFanChangeBand(fanChange);
 
@@ -412,6 +430,54 @@ function buildFanReaction(expectation, fanChange) {
   }
 
   if (expectation.outcome === "mild deviation") {
+    if (expectation.subtype === "close_mild") {
+      if (band === "strongly negative" || band === "negative") {
+        return "This was close enough to your lane to feel plausible, which made the weak response more noticeable.";
+      }
+
+      if (band === "neutral/mixed") {
+        return "Your audience mostly treated this as part of your range, even if the response stayed cautious.";
+      }
+
+      if (band === "positive") {
+        return "Your audience treated this as part of your range, and it landed well.";
+      }
+
+      return "Your audience accepted the variation easily and rewarded it like a natural extension of your sound.";
+    }
+
+    if (expectation.subtype === "medium_mild") {
+      if (band === "strongly negative" || band === "negative") {
+        return "The detour felt noticeable, and the weak landing gave your audience reason to pull back.";
+      }
+
+      if (band === "neutral/mixed") {
+        return "The detour was tolerated, but your audience still seems uncertain about it.";
+      }
+
+      if (band === "positive") {
+        return "The detour worked better than expected, and your audience gave it some room.";
+      }
+
+      return "A noticeable pivot landed cleanly enough that your audience was willing to follow it.";
+    }
+
+    if (expectation.subtype === "risky_mild") {
+      if (band === "strongly negative" || band === "negative") {
+        return "Your audience accepted the risk in theory, but the release still lost them.";
+      }
+
+      if (band === "neutral/mixed") {
+        return "The gamble stayed afloat, but your audience still sounds divided on the move.";
+      }
+
+      if (band === "positive") {
+        return "The gamble paid off and your audience seemed willing to follow you.";
+      }
+
+      return "You pushed hard against your established image, and the audience rewarded the risk.";
+    }
+
     if (band === "strongly negative") {
       return "Your audience tolerated the pivot in theory, but the release still lost them hard.";
     }
@@ -450,7 +516,8 @@ function simulateRelease(artistProfile, genreName, themeName) {
   const spectrumBefore = artistProfile.spectrum;
   const fansBefore = artistProfile.fans;
   const expectation = getExpectation(dominantGenreBefore, genreName, spectrumBefore, song.finalScore);
-  const fanChange = quality.band.fanBonus + expectation.modifier;
+  const subtypeAdjustment = getSubtypeAdjustment(expectation, quality.band.label);
+  const fanChange = quality.band.fanBonus + expectation.modifier + subtypeAdjustment;
   const fanChangeBand = getFanChangeBand(fanChange);
   const fanReaction = buildFanReaction(expectation, fanChange);
   const fansAfter = Math.max(0, fansBefore + fanChange);
@@ -471,6 +538,7 @@ function simulateRelease(artistProfile, genreName, themeName) {
     qualityBand: quality.band.label,
     fanChange,
     fanChangeBand,
+    subtypeAdjustment,
     fansAfter,
     dominantGenreBefore,
     dominantGenreAfter,
@@ -478,6 +546,7 @@ function simulateRelease(artistProfile, genreName, themeName) {
     spectrumAfter: updatedSpectrum,
     expectationOutcome: expectation.outcome,
     expectationDetail: expectation.detail,
+    expectationSubtype: expectation.subtype,
   });
 
   return {
@@ -489,6 +558,7 @@ function simulateRelease(artistProfile, genreName, themeName) {
     expectation,
     fanChange,
     fanChangeBand,
+    subtypeAdjustment,
     fanReaction,
     fansBefore,
     fansAfter,
@@ -517,7 +587,7 @@ function printReleaseHistory(releaseHistory) {
       `#${entry.releaseNumber} ${entry.genreName} + ${entry.themeName} | ${entry.tag} | score ${formatSigned(entry.songScore)} | ${entry.colorLabel} | ${entry.qualityBand} | fans ${formatSigned(entry.fanChange)} -> ${entry.fansAfter}`,
     );
     console.log(
-      `   identity ${entry.dominantGenreBefore}/${formatSigned(entry.spectrumBefore)} -> ${entry.dominantGenreAfter}/${formatSigned(entry.spectrumAfter)} | ${entry.expectationOutcome} | ${entry.fanChangeBand}`,
+      `   identity ${entry.dominantGenreBefore}/${formatSigned(entry.spectrumBefore)} -> ${entry.dominantGenreAfter}/${formatSigned(entry.spectrumAfter)} | ${entry.expectationOutcome} | ${entry.expectationSubtype || entry.expectationDetail} | ${entry.fanChangeBand}`,
     );
   });
 }
@@ -571,9 +641,10 @@ function printReleaseResult(result, artistProfile, options = {}) {
   if (isDeveloperMode) {
     console.log(`Genre matched dominant genre: ${result.expectation.sameGenre ? "yes" : "no"}`);
     console.log(`Middle flexibility active: ${result.expectation.isFlexibleMiddle ? "yes" : "no"}`);
-    console.log(`Internal expectation detail: ${result.expectation.detail}`);
+    console.log(`Internal expectation subtype: ${result.expectation.subtype}`);
     console.log(`Base expectation tier: ${result.expectation.baseOutcome}`);
     console.log(`Public expectation tier: ${result.expectation.outcome}`);
+    console.log(`Subtype adjustment: ${formatSigned(result.subtypeAdjustment)}`);
   }
 
   printReleaseHistory(artistProfile.releaseHistory);
