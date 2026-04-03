@@ -1,6 +1,6 @@
 # Music Career CLI Prototype
 
-This repo currently contains a single-file Node CLI prototype for a music career simulation.
+This repo contains a single-file Node CLI prototype for a music career simulation.
 
 Main entry point:
 
@@ -21,16 +21,19 @@ node .\genre-theme-cli.js --dev --artist "Pop"
 
 ## Current Prototype Scope
 
-The prototype is testing:
+The prototype is currently testing:
 
 - song identity from `Genre + Theme`
 - artist identity drift over repeated releases
 - fan reaction based on audience expectation
+- audience segmentation into `core` and `casual` fans
+- short-term momentum / streak
+- light freshness / repetition fatigue
 - how mainstream vs experimental positioning evolves over time
 
-It is intentionally still text-only and single-file.
+It is still intentionally text-only and single-file.
 
-## Current Design Summary
+## Core Structure
 
 ### Song identity
 
@@ -55,24 +58,29 @@ Song spectrum:
   - hard mismatch = `+2`
 - clamp final score to `-5..+5`
 
-Tags are fixed by a 3x3 lookup table.
+Tags are still fixed by a 3x3 lookup table.
 
 ### Artist identity
 
 The player starts as a `Pop`, `Metal`, or `Jazz` artist.
 
-Each artist has:
+Each artist currently tracks:
 
 - genre identity weights
 - current spectrum position
-- fan count
+- total fans
+- `coreFans`
+- `casualFans`
+- `momentum`
 - release history
 
 Each release updates:
 
 - fans
+- audience split
 - genre weights
 - artist spectrum
+- momentum
 - recent release log
 
 ### Quality
@@ -86,7 +94,7 @@ Quality bands:
 - `Strong`
 - `Great`
 
-These feed fan change together with expectation.
+These feed fan change together with expectation and the current overlay systems.
 
 ## Expectation System
 
@@ -108,23 +116,23 @@ Important current rules:
 
 - `same_genre_close` is tighter than before
   - distance `0..1` stays a strong match
-  - distance `2` is usually not a free strong match anymore
-- narrow carve-out exists so obviously core cases like `Pop artist -> Pop + Love` can still read as a true strong match
+  - distance `2` is not broadly treated as a free strong match anymore
+- a narrow carve-out still keeps obvious core cases like `Pop artist -> Pop + Love` feeling like true strong matches
 - middle flexibility is active when artist spectrum is between `-1` and `+1`
   - it can soften `major deviation -> mild deviation`
-  - this softened case becomes internal subtype `risky_mild`
+  - that softened case becomes internal subtype `risky_mild`
   - it should not broadly upgrade mild cases into strong matches
 
-## Mild Deviation Patch
+## Mild Deviation Texture
 
-The most recent tuning pass split `mild deviation` into 3 internal behaviors:
+`mild deviation` is now intentionally split into 3 internal behaviors:
 
 - `close_mild`
   - tolerated
-  - small upside only when quality is actually good
+  - can work, but should not feel like a free casual-popularity win
 - `medium_mild`
   - uncertain / flatter
-  - tends to hover around neutral unless quality helps
+  - often hovers around neutral unless quality helps
 - `risky_mild`
   - softened major deviation from the middle
   - swingier and more quality-sensitive
@@ -139,9 +147,136 @@ Current values:
 - `medium_mild: Poor -2, Decent 0, Strong +1, Great +2`
 - `risky_mild: Poor -4, Decent -1, Strong +3, Great +5`
 
+## Audience Segmentation
+
+The old single-fan-count model is still visible to the player, but internally the audience is split into:
+
+- `core fans`
+- `casual fans`
+
+Current intent:
+
+- core fans are more tolerant of experimentation
+- casual fans respond more strongly to clear, on-brand releases
+- casual fans leave faster on misses
+- total fans remain the main visible number
+
+The audience starts with:
+
+- `STARTING_CORE_RATIO = 0.3`
+
+So a 100-fan start becomes:
+
+- `30 core`
+- `70 casual`
+
+Important implementation detail:
+
+- the game still computes a release result first
+- then the result is distributed across core/casual
+- total fans are recomputed from `coreFans + casualFans`
+
+Current audience labels are ratio-driven and meant to visibly evolve:
+
+- `Very casual-heavy audience`
+- `Casual-heavy audience`
+- `Broad audience`
+- `Mixed audience`
+- `Loyal audience`
+- `Core-driven audience`
+
+## Off-Genre Friction
+
+There is now a small off-genre friction layer on top of the existing expectation logic.
+
+Intent:
+
+- spectrum alignment still matters a lot
+- off-genre releases still retain genre friction
+- strongly defined artists should feel more resistance on off-genre mild deviations
+- mixed / genre-bending artists should get a bit more freedom
+
+Important constraints:
+
+- no new public-facing expectation tiers were added
+- this is handled as a small internal adjustment
+- excellent off-genre songs can still work
+
+Current feel target:
+
+- off-genre success should feel more core-supported than broadly casual by default
+
+## Momentum / Streak
+
+There is now a lightweight momentum layer.
+
+Top-level controls:
+
+- `ENABLE_MOMENTUM = true`
+- `MOMENTUM_MIN = -2`
+- `MOMENTUM_MAX = 2`
+
+Intent:
+
+- represent short-term heat / slump
+- create hot streaks, cold streaks, and recovery
+- stay secondary to expectation, quality, and audience systems
+
+Current behavior:
+
+- momentum starts at `0`
+- `very positive` results are the main way to climb into a hot streak
+- `positive` results usually preserve heat and can build from `0 -> +1`
+- `neutral/mixed` drifts momentum toward `0`
+- `negative` and `strongly negative` drag momentum downward
+- a bad miss can now break a hot streak more sharply than before
+
+Momentum still only adds a small modifier to fan change.
+
+## Fatigue / Repetition
+
+There is now a lightweight freshness / fatigue layer.
+
+Top-level controls:
+
+- `ENABLE_FATIGUE = true`
+- `FATIGUE_WINDOW = 3`
+
+Intent:
+
+- repeated safe moves should become a little less exciting
+- repeated upside should taper a bit
+- casual listeners should get bored first
+- consistency should still be viable
+
+Current fatigue states:
+
+- `fresh`
+- `familiar`
+- `overplayed`
+
+Current detection:
+
+- exact repetition:
+  - same `genre + theme` as one or more of the last 3 releases
+- style repetition:
+  - same `genre` and nearby song spectrum as recent releases
+
+Current effect:
+
+- fatigue mainly trims upside
+- fatigue mainly leans against casual gains
+- fatigue can lightly suppress momentum gain on repetitive runs
+- fatigue should not heavily punish already bad releases
+
+Note:
+
+- `--dev` mode cycles through all 9 genre/theme combinations, so it is not the best way to naturally observe heavy fatigue
+- repeated `--run` or interactive play is better for tuning this layer
+
 ## Genre Drift
 
-Genre drift is intentionally tunable near the top of the file.
+Genre drift remains intentionally tunable near the top of the file.
 
 Current constants:
 
@@ -168,7 +303,19 @@ Current useful dev output includes:
 - base expectation tier
 - public expectation tier
 - subtype adjustment
-- fan change
+- dominant genre weight before release
+- whether genre friction was applied
+- off-genre adjustment
+- fatigue pattern / fatigue state / fatigue adjustment
+- whether momentum gain was suppressed by fatigue
+- momentum before release
+- base fan change before fatigue
+- base fan change before momentum
+- momentum adjustment
+- total final fan change
+- core fans before / after
+- casual fans before / after
+- audience split impact
 - fan change band
 - reaction text
 
@@ -176,27 +323,52 @@ Current useful dev output includes:
 
 If continuing work in a new Codex session, try not to break these:
 
-- strong matches feel rewarding
+- strong matches still feel rewarding
 - poor songs can still disappoint even in-lane
-- artist reinvention happens gradually through repeated releases
-- middle-spectrum artists have more freedom, but not automatic safety
+- artist reinvention still happens gradually through repeated releases
+- middle-spectrum artists still have more freedom, but not automatic safety
 - risky songs can still land if quality is strong
-- replay loop and single-file CLI structure stay intact
+- off-genre success should feel more earned and more core-supported
+- casual listeners should be more fragile than core listeners
+- momentum should matter, but stay a soft layer
+- fatigue should trim repetition, not punish identity itself
+- replay loop and single-file CLI structure should stay intact
 
 ## Recommended Next Areas
 
-Likely sensible next experiments:
+Current preferred order for future layers:
+
+1. audience segmentation
+2. momentum / streak
+3. release fatigue / repetition
+4. breakthrough moments
+
+The first 3 are now in the file in lightweight form.
+
+Most likely next experiment:
+
+- breakthrough moments
+
+Recommended rule for any future layer:
+
+- put it behind a top-level flag like `ENABLE_*`
+- print its contribution in developer mode
+- keep the old visible result underneath it
+- patch the existing helper structure instead of rewriting the file
+
+Other sensible next experiments:
 
 - better identity readouts beyond dominant genre weight alone
 - release timeline / year / era progression
 - fan subgroups with different preferences
 - tag-specific modifiers
 - album releases instead of single songs only
-- better balancing of `same_genre_close` vs `close_mild`
+- further fatigue tuning once repeated play data is available
+- further tuning of momentum so hot streaks and slumps feel legible but not dominant
 
 ## Handover Notes For A New Codex Session
 
-If you start a fresh session, the most important file to inspect first is:
+If you start a fresh session, inspect first:
 
 - `genre-theme-cli.js`
 
@@ -207,11 +379,27 @@ Look near the top of the file for the main tuning knobs:
 - artist types
 - expectation modifiers
 - mild subtype adjustments
+- audience split rules
+- off-genre friction rules
+- momentum flags / caps
+- fatigue flags / window
 - genre drift constants
 
-When making changes, prefer patching the current helper structure rather than rewriting the whole file. The current prototype has already been tuned across multiple iterations, especially around:
+Important implementation guidance:
+
+- patch in place
+- do not rewrite the prototype from scratch
+- keep the single-file CLI structure
+- keep normal mode readable and compact
+- keep developer mode verbose enough to expose every modifier layer
+
+Current systems were tuned iteratively around:
 
 - middle flexibility
 - risky pivots
 - mild deviation texture
 - gradual artist identity drift
+- core vs casual audience behavior
+- off-genre genre friction
+- momentum streak readability
+- repetition fatigue as a light freshness layer
