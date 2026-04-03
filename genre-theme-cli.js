@@ -58,22 +58,10 @@ const EXPECTATION_MODIFIERS = {
   "major deviation": -10,
 };
 
-const FAN_REACTIONS = {
-  "strong match": "Your audience loved this release.",
-  "mild deviation": "Some fans were unsure, but the song still connected.",
-  "major deviation": "This release challenged your audience's expectations.",
-};
-
-const FLEXIBLE_FAN_REACTIONS = {
-  "strong match": "Your audience sees this as part of your range, and it landed cleanly.",
-  "mild deviation": "Your audience appreciated the flexibility in your sound.",
-  "major deviation": "Even this sharp turn felt easier to absorb because your audience expects some range.",
-};
-
 const SCORE_MIN = -5;
 const SCORE_MAX = 5;
-const GENRE_DRIFT_GAIN = 12;
-const GENRE_DRIFT_LOSS = 6;
+const GENRE_GAIN = 10;
+const GENRE_LOSS = 5;
 const HISTORY_LIMIT = 5;
 
 function clamp(value, min, max) {
@@ -262,12 +250,24 @@ function rollQuality() {
   };
 }
 
-function softenExpectation(outcome) {
-  if (outcome === "major deviation") {
-    return "mild deviation";
+function getFanChangeBand(fanChange) {
+  if (fanChange >= 10) {
+    return "very positive";
   }
 
-  return outcome;
+  if (fanChange >= 4) {
+    return "positive";
+  }
+
+  if (fanChange >= -3) {
+    return "neutral/mixed";
+  }
+
+  if (fanChange >= -9) {
+    return "negative";
+  }
+
+  return "strongly negative";
 }
 
 function getArtistIdentityDescriptor(dominantGenre, spectrum) {
@@ -290,32 +290,52 @@ function getArtistIdentityDescriptor(dominantGenre, spectrum) {
   return `experimental ${dominantGenre.toLowerCase()} act`;
 }
 
+function softenExpectation(baseOutcome, detail) {
+  if (baseOutcome === "major deviation") {
+    return "mild deviation";
+  }
+
+  if (baseOutcome === "mild deviation" && detail === "same-genre-medium-stretch") {
+    return "mild deviation";
+  }
+
+  return baseOutcome;
+}
+
 function getExpectation(dominantGenre, songGenre, artistSpectrum, songSpectrum) {
   const sameGenre = dominantGenre === songGenre;
   const spectrumDistance = Math.abs(artistSpectrum - songSpectrum);
   const isFlexibleMiddle = artistSpectrum >= -1 && artistSpectrum <= 1;
-
+  let detail = "off-genre-medium-stretch";
   let baseOutcome = "mild deviation";
 
-  if (spectrumDistance <= 2) {
-    baseOutcome = sameGenre ? "strong match" : "mild deviation";
-  } else if (spectrumDistance <= 4) {
+  if (spectrumDistance <= 2 && sameGenre) {
+    detail = "same-genre-close";
+    baseOutcome = "strong match";
+  } else if (spectrumDistance <= 2 && !sameGenre) {
+    detail = "off-genre-close";
+    baseOutcome = "mild deviation";
+  } else if (spectrumDistance <= 4 && sameGenre) {
+    detail = "same-genre-medium-stretch";
+    baseOutcome = "mild deviation";
+  } else if (spectrumDistance <= 4 && !sameGenre) {
+    detail = "off-genre-medium-stretch";
     baseOutcome = "mild deviation";
   } else {
+    detail = "true-major-deviation";
     baseOutcome = "major deviation";
   }
 
-  const outcome = isFlexibleMiddle ? softenExpectation(baseOutcome) : baseOutcome;
-  const reactionTable = isFlexibleMiddle ? FLEXIBLE_FAN_REACTIONS : FAN_REACTIONS;
+  const outcome = isFlexibleMiddle ? softenExpectation(baseOutcome, detail) : baseOutcome;
 
   return {
     baseOutcome,
+    detail,
     outcome,
     sameGenre,
     spectrumDistance,
     isFlexibleMiddle,
     modifier: EXPECTATION_MODIFIERS[outcome],
-    reaction: reactionTable[outcome],
   };
 }
 
@@ -359,9 +379,9 @@ function updateGenreWeights(currentWeights, releasedGenre) {
 
   Object.keys(nextWeights).forEach((genreName) => {
     if (genreName === releasedGenre) {
-      nextWeights[genreName] += GENRE_DRIFT_GAIN;
+      nextWeights[genreName] += GENRE_GAIN;
     } else {
-      nextWeights[genreName] = Math.max(0, nextWeights[genreName] - GENRE_DRIFT_LOSS);
+      nextWeights[genreName] = Math.max(0, nextWeights[genreName] - GENRE_LOSS);
     }
   });
 
@@ -370,6 +390,56 @@ function updateGenreWeights(currentWeights, releasedGenre) {
 
 function updateArtistSpectrum(currentSpectrum, songSpectrum) {
   return clamp(Math.round((currentSpectrum * 3 + songSpectrum) / 4), SCORE_MIN, SCORE_MAX);
+}
+
+function buildFanReaction(expectation, fanChange) {
+  const band = getFanChangeBand(fanChange);
+
+  if (expectation.outcome === "strong match") {
+    if (band === "strongly negative" || band === "negative") {
+      return "Your audience expected this to connect, so the weak response felt disappointing.";
+    }
+
+    if (band === "neutral/mixed") {
+      return "This fit your lane, but it landed more softly than your audience expected.";
+    }
+
+    if (band === "positive") {
+      return "Your audience responded well to a release that felt true to your identity.";
+    }
+
+    return "Your audience loved this release and it reinforced exactly who you are.";
+  }
+
+  if (expectation.outcome === "mild deviation") {
+    if (band === "strongly negative") {
+      return "Your audience tolerated the pivot in theory, but the release still lost them hard.";
+    }
+
+    if (band === "negative") {
+      return "The variation felt shaky, and a noticeable part of your audience pulled back.";
+    }
+
+    if (band === "neutral/mixed") {
+      return "The detour was tolerated, but your audience still seems uncertain about it.";
+    }
+
+    if (band === "positive") {
+      return "The variation connected well enough that your audience seemed open to the shift.";
+    }
+
+    return "The gamble paid off and your audience rewarded the range in your sound.";
+  }
+
+  if (band === "very positive" || band === "positive") {
+    return "This was a real gamble, but strong execution convinced more fans than expected.";
+  }
+
+  if (band === "neutral/mixed") {
+    return "This release pushed against audience expectations, but the fallout stayed manageable.";
+  }
+
+  return "This release challenged your audience's expectations and the backlash was real.";
 }
 
 function simulateRelease(artistProfile, genreName, themeName) {
@@ -381,6 +451,8 @@ function simulateRelease(artistProfile, genreName, themeName) {
   const fansBefore = artistProfile.fans;
   const expectation = getExpectation(dominantGenreBefore, genreName, spectrumBefore, song.finalScore);
   const fanChange = quality.band.fanBonus + expectation.modifier;
+  const fanChangeBand = getFanChangeBand(fanChange);
+  const fanReaction = buildFanReaction(expectation, fanChange);
   const fansAfter = Math.max(0, fansBefore + fanChange);
   const updatedWeights = updateGenreWeights(artistProfile.genreWeights, genreName);
   const updatedSpectrum = updateArtistSpectrum(spectrumBefore, song.finalScore);
@@ -398,12 +470,14 @@ function simulateRelease(artistProfile, genreName, themeName) {
     colorLabel: descriptor.colorLabel,
     qualityBand: quality.band.label,
     fanChange,
+    fanChangeBand,
     fansAfter,
     dominantGenreBefore,
     dominantGenreAfter,
     spectrumBefore,
     spectrumAfter: updatedSpectrum,
     expectationOutcome: expectation.outcome,
+    expectationDetail: expectation.detail,
   });
 
   return {
@@ -414,6 +488,8 @@ function simulateRelease(artistProfile, genreName, themeName) {
     spectrumBefore,
     expectation,
     fanChange,
+    fanChangeBand,
+    fanReaction,
     fansBefore,
     fansAfter,
     updatedWeights,
@@ -441,7 +517,7 @@ function printReleaseHistory(releaseHistory) {
       `#${entry.releaseNumber} ${entry.genreName} + ${entry.themeName} | ${entry.tag} | score ${formatSigned(entry.songScore)} | ${entry.colorLabel} | ${entry.qualityBand} | fans ${formatSigned(entry.fanChange)} -> ${entry.fansAfter}`,
     );
     console.log(
-      `   identity ${entry.dominantGenreBefore}/${formatSigned(entry.spectrumBefore)} -> ${entry.dominantGenreAfter}/${formatSigned(entry.spectrumAfter)} | ${entry.expectationOutcome}`,
+      `   identity ${entry.dominantGenreBefore}/${formatSigned(entry.spectrumBefore)} -> ${entry.dominantGenreAfter}/${formatSigned(entry.spectrumAfter)} | ${entry.expectationOutcome} | ${entry.fanChangeBand}`,
     );
   });
 }
@@ -460,7 +536,9 @@ function printArtistProfile(artistProfile) {
   printReleaseHistory(artistProfile.releaseHistory);
 }
 
-function printReleaseResult(result, artistProfile) {
+function printReleaseResult(result, artistProfile, options = {}) {
+  const isDeveloperMode = options.developerMode === true;
+
   console.log("\nRelease Result");
   console.log(`Genre: ${result.song.genreName}`);
   console.log(`Theme: ${result.song.themeName}`);
@@ -478,18 +556,26 @@ function printReleaseResult(result, artistProfile) {
   console.log(`Artist dominant genre before release: ${result.dominantGenreBefore}`);
   console.log(`Artist spectrum before release: ${formatSigned(result.spectrumBefore)}`);
   console.log(renderSpectrumBar(result.spectrumBefore));
-  console.log(`Base expectation tier: ${result.expectation.baseOutcome}`);
-  console.log(`Middle flexibility: ${result.expectation.isFlexibleMiddle ? "active" : "inactive"}`);
   console.log(`Expectation result: ${result.expectation.outcome}`);
   console.log(`Spectrum distance: ${result.expectation.spectrumDistance}`);
   console.log(`Fan change: ${formatSigned(result.fanChange)}`);
-  console.log(`Fan reaction: ${result.expectation.reaction}`);
+  console.log(`Fan change band: ${result.fanChangeBand}`);
+  console.log(`Fan reaction: ${result.fanReaction}`);
   console.log(`Total fans: ${result.fansAfter}`);
   console.log(`Updated genre identity: ${printWeights(result.updatedWeights)}`);
   console.log(`Updated artist spectrum: ${formatSigned(result.updatedSpectrum)}`);
   console.log(renderSpectrumBar(result.updatedSpectrum));
   console.log(`Current dominant genre: ${result.dominantGenreAfter}`);
   console.log(`Current identity read: ${getArtistIdentityDescriptor(result.dominantGenreAfter, result.updatedSpectrum)}`);
+
+  if (isDeveloperMode) {
+    console.log(`Genre matched dominant genre: ${result.expectation.sameGenre ? "yes" : "no"}`);
+    console.log(`Middle flexibility active: ${result.expectation.isFlexibleMiddle ? "yes" : "no"}`);
+    console.log(`Internal expectation detail: ${result.expectation.detail}`);
+    console.log(`Base expectation tier: ${result.expectation.baseOutcome}`);
+    console.log(`Public expectation tier: ${result.expectation.outcome}`);
+  }
+
   printReleaseHistory(artistProfile.releaseHistory);
 }
 
@@ -671,7 +757,7 @@ function printDeveloperMode(artistKey) {
   for (const genreName of Object.keys(GENRES)) {
     for (const themeName of Object.keys(THEMES)) {
       const result = simulateRelease(artistProfile, genreName, themeName);
-      printReleaseResult(result, artistProfile);
+      printReleaseResult(result, artistProfile, { developerMode: true });
     }
   }
 }
