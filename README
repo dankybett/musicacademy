@@ -1,0 +1,266 @@
+Build a simple CLI prototype for a music-making game. The purpose of this prototype is to test the interaction between:
+
+Genre
+Theme
+Spectrum shift between Cohesion and Uniqueness
+Tag assignment
+Legacy-style outcomes
+
+Do not add any complex dice mechanics yet. The dice should only produce a raw quality score.
+
+Core design
+
+The player creates a song by selecting:
+
+1 Genre
+1 Theme
+
+The game then:
+
+Calculates base Cohesion and Uniqueness
+Applies a spectrum shift depending on whether the Genre and Theme are aligned or mismatched
+Assigns a Tag based on the Genre + Theme combination
+Rolls 3d20 for song quality
+Calculates outcome scores:
+Fans
+Critics
+Longevity
+
+The prototype should clearly print every step so the system is easy to inspect and tune.
+
+Genres
+
+Use these three genres:
+
+Pop: cohesion 8, uniqueness 2, preference "mainstream"
+Metal: cohesion 3, uniqueness 7, preference "edge"
+Jazz: cohesion 5, uniqueness 6, preference "experimental"
+Themes
+
+Use these three themes:
+
+Love: cohesion +2, uniqueness -1, type "mainstream"
+Rebellion: cohesion -1, uniqueness +2, type "edge"
+Existential: cohesion -2, uniqueness +3, type "experimental"
+Spectrum shift rules
+
+First calculate:
+
+cohesion = genre.cohesion + theme.cohesion_mod
+uniqueness = genre.uniqueness + theme.uniqueness_mod
+
+Then apply a spectrum shift:
+
+If genre.preference matches theme.type:
+no shift
+If they do not match:
+subtract 3 from cohesion
+add 3 to uniqueness
+
+Clamp cohesion and uniqueness so they cannot go below 0.
+
+This shift is meant to represent that mismatched genre/theme combinations become more unusual, not weaker.
+
+Examples:
+
+Pop + Love should stay strongly cohesive
+Metal + Love should shift toward uniqueness
+Jazz + Existential should stay naturally unique
+Tag assignment
+
+Assign exactly one tag for each Genre + Theme combination:
+
+Pop + Love = Anthemic
+Pop + Rebellion = Edgy Pop
+Pop + Existential = Melancholic Pop
+Metal + Love = Ironic Romance
+Metal + Rebellion = Pure Aggression
+Metal + Existential = Doom
+Jazz + Love = Smooth
+Jazz + Rebellion = Chaotic
+Jazz + Existential = Abstract
+
+The tag should be displayed prominently because this is one of the main things being tested in the prototype.
+
+Dice
+
+Roll 3d20.
+
+The three dice should just be standard d20s with no special faces and no effect on cohesion or uniqueness.
+
+The only purpose of the dice in this prototype is to generate:
+
+quality = die1 + die2 + die3
+
+Display all three individual rolls and the total quality.
+
+Ratios
+
+After cohesion and uniqueness are finalized, calculate:
+
+total_identity = cohesion + uniqueness
+
+If total_identity is 0, handle safely to avoid divide-by-zero.
+
+Otherwise calculate:
+
+cohesion_ratio = cohesion / total_identity
+uniqueness_ratio = uniqueness / total_identity
+
+These ratios are used to determine what kind of reception the song gets.
+
+Base outcome formulas
+
+Calculate:
+
+fans = quality * cohesion_ratio * 10
+critics = quality * uniqueness_ratio * 10
+
+For longevity, do not use balance.
+
+Instead, longevity should reward strong identity in either direction.
+
+Use:
+
+identity_strength = abs(cohesion_ratio - uniqueness_ratio)
+longevity = quality * (0.5 + identity_strength) * 10
+
+This means:
+
+highly cohesive songs can have strong longevity as evergreen hits
+highly unique songs can have strong longevity as cult classics or influential works
+middle-of-the-road songs are less memorable
+Tags as legacy types
+
+Each tag should represent a different kind of legacy or staying power.
+
+Use these tag modifiers and longevity rules:
+
+Anthemic
+
+Represents an evergreen mass-appeal hit.
+
+fans x1.3
+critics x1.0
+longevity x1.4 if cohesion_ratio > 0.6, otherwise x0.9
+Edgy Pop
+
+Represents a flashy hit that burns bright and fades faster.
+
+fans x1.5
+critics x1.1
+longevity x0.7
+Melancholic Pop
+
+Represents a crossover classic with broad appeal and critical respect.
+
+fans x1.1
+critics x1.1
+longevity x1.5 if fans >= 150 and critics >= 150, otherwise x1.0
+Ironic Romance
+
+Represents a cult-classic oddity.
+
+fans x0.85
+critics x1.4
+longevity x1.4 if uniqueness_ratio > 0.65, otherwise x1.0
+Pure Aggression
+
+Represents a confrontational critical favorite with lower staying power.
+
+fans x0.8
+critics x1.5
+longevity x0.85
+Doom
+
+Represents a heavy, influential landmark work.
+
+fans x0.8
+critics x1.5
+longevity x1.5 if uniqueness_ratio > 0.7, otherwise x1.1
+Smooth
+
+Represents a warm, replayable classic.
+
+fans x1.2
+critics x1.0
+longevity x1.3 if cohesion_ratio > 0.55, otherwise x1.0
+Chaotic
+
+Represents a daring, unstable experiment.
+
+fans x0.75
+critics x1.45
+longevity x1.25 if uniqueness_ratio > 0.65, otherwise x0.95
+Abstract
+
+Represents an influential cult classic.
+
+fans x0.7
+critics x1.6
+longevity x1.6 if uniqueness_ratio > 0.7, otherwise x1.0
+
+Apply tag modifiers after calculating the base Fans, Critics, and Longevity scores.
+
+Round final displayed values to whole numbers or one decimal place.
+
+Prototype goals
+
+This is not meant to be a full game yet. It is meant to help answer these questions:
+
+Does Genre + Theme feel meaningfully different?
+Does the spectrum shift create intuitive identity changes?
+Do Tags feel like distinct legacy archetypes?
+Do the outcomes feel thematic and readable?
+
+The code should be structured so I can later add:
+
+special dice
+tag-synergy dice
+more genres
+more themes
+career progression
+Interface requirements
+
+Make it CLI/text-based only.
+
+The user flow should be:
+
+Show available Genres
+Let player choose one
+Show available Themes
+Let player choose one
+Print:
+selected genre
+selected theme
+base cohesion and uniqueness
+whether there was a match or mismatch
+the spectrum shift applied
+final cohesion and uniqueness
+assigned tag
+Roll 3d20 and show each roll
+Show:
+total quality
+cohesion_ratio
+uniqueness_ratio
+base fans/critics/longevity
+tag modifiers applied
+final fans/critics/longevity
+Print a short interpretation line such as:
+"Mainstream hit with staying power"
+"Critics' darling and future cult classic"
+"Flashy success but unlikely to last"
+Implementation notes
+
+Use clean, readable code with:
+
+small helper functions
+simple data structures
+comments explaining the formulas
+easy-to-edit constants for tuning values
+
+Please implement this in a single file first.
+
+At the end, allow the user to play again without restarting the program.
+
+Also include a small developer/testing mode that can run all 9 Genre + Theme combinations once each and print the resulting tags and stats, so I can quickly inspect whether the system feels balanced.
