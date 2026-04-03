@@ -74,6 +74,8 @@ const STARTING_CORE_RATIO = 0.3;
 const ENABLE_MOMENTUM = true;
 const MOMENTUM_MIN = -2;
 const MOMENTUM_MAX = 2;
+const ENABLE_FATIGUE = true;
+const FATIGUE_WINDOW = 3;
 
 const AUDIENCE_SPLIT_RULES = {
   "strong match": {
@@ -558,18 +560,109 @@ function getMomentumAdjustment(momentum, baseFanChangeBeforeMomentum) {
   return 0;
 }
 
-function getMomentumChange(fanChangeBand, momentumBefore) {
+function getFatigueLabel(fatigueScore) {
+  if (fatigueScore >= 2) {
+    return "overplayed";
+  }
+
+  if (fatigueScore === 1) {
+    return "familiar";
+  }
+
+  return "fresh";
+}
+
+function getReleaseFatigue(releaseHistory, genreName, themeName, songSpectrum) {
+  const recentEntries = releaseHistory.slice(-FATIGUE_WINDOW);
+
+  if (!ENABLE_FATIGUE || recentEntries.length === 0) {
+    return {
+      recentPattern: recentEntries.map((entry) => `${entry.genreName} + ${entry.themeName} (${formatSigned(entry.songScore)})`),
+      exactRepetition: false,
+      styleRepetition: false,
+      exactMatches: 0,
+      styleMatches: 0,
+      fatigueScore: 0,
+      label: getFatigueLabel(0),
+    };
+  }
+
+  const exactMatches = recentEntries.filter((entry) => entry.genreName === genreName && entry.themeName === themeName).length;
+  const styleMatches = recentEntries.filter(
+    (entry) => entry.genreName === genreName && Math.abs(entry.songScore - songSpectrum) <= 1,
+  ).length;
+
+  let fatigueScore = 0;
+
+  if (exactMatches >= 1) {
+    fatigueScore = 1;
+  }
+
+  if (styleMatches >= 2) {
+    fatigueScore = Math.max(fatigueScore, 1);
+  }
+
+  if (exactMatches >= 2 || styleMatches >= 3) {
+    fatigueScore = 2;
+  }
+
+  return {
+    recentPattern: recentEntries.map((entry) => `${entry.genreName} + ${entry.themeName} (${formatSigned(entry.songScore)})`),
+    exactRepetition: exactMatches > 0,
+    styleRepetition: styleMatches > 0,
+    exactMatches,
+    styleMatches,
+    fatigueScore,
+    label: getFatigueLabel(fatigueScore),
+  };
+}
+
+function getCurrentFreshness(releaseHistory) {
+  if (releaseHistory.length < 2) {
+    return getFatigueLabel(0);
+  }
+
+  const recentEntries = releaseHistory.slice(-FATIGUE_WINDOW);
+  const latest = recentEntries[recentEntries.length - 1];
+  return getReleaseFatigue(recentEntries.slice(0, -1), latest.genreName, latest.themeName, latest.songScore).label;
+}
+
+function getFatigueAdjustment(fatigueScore, baseFanChangeBeforeFatigue) {
+  if (!ENABLE_FATIGUE || fatigueScore === 0 || baseFanChangeBeforeFatigue <= 0) {
+    return 0;
+  }
+
+  return -Math.min(fatigueScore, 2);
+}
+
+function getFatigueCoreBias(fatigueScore, fanChange) {
+  if (!ENABLE_FATIGUE || fatigueScore === 0 || fanChange <= 0) {
+    return 0;
+  }
+
+  return fatigueScore === 1 ? 0.06 : 0.12;
+}
+
+function getMomentumChange(fanChangeBand, momentumBefore, fatigueScore) {
   if (!ENABLE_MOMENTUM) {
     return 0;
   }
 
   if (fanChangeBand === "very positive") {
+    if (ENABLE_FATIGUE && fatigueScore >= 2) {
+      return 0;
+    }
+
     return momentumBefore < MOMENTUM_MAX ? 1 : 0;
   }
 
   if (fanChangeBand === "positive") {
     if (momentumBefore < 0) {
       return 1;
+    }
+
+    if (ENABLE_FATIGUE && fatigueScore >= 1) {
+      return 0;
     }
 
     if (momentumBefore === 0) {
@@ -662,9 +755,16 @@ function getAudienceSplitRule(expectation, fanChange, dominantGenreWeight) {
   return splitRule;
 }
 
-function applyAudienceSegmentation(artistProfile, expectation, fanChange, dominantGenreWeight) {
+function applyAudienceSegmentation(artistProfile, expectation, fanChange, dominantGenreWeight, fatigueCoreBias) {
   const splitRule = getAudienceSplitRule(expectation, fanChange, dominantGenreWeight);
-  const split = splitSignedTotal(fanChange, splitRule.core);
+  const adjustedSplitRule =
+    fanChange > 0 && fatigueCoreBias > 0
+      ? {
+          core: clamp(splitRule.core + fatigueCoreBias, 0.05, 0.9),
+          casual: clamp(splitRule.casual - fatigueCoreBias, 0.1, 0.95),
+        }
+      : splitRule;
+  const split = splitSignedTotal(fanChange, adjustedSplitRule.core);
   const coreFansBefore = artistProfile.coreFans;
   const casualFansBefore = artistProfile.casualFans;
   const coreFansAfter = Math.max(0, coreFansBefore + split.primary);
@@ -672,7 +772,7 @@ function applyAudienceSegmentation(artistProfile, expectation, fanChange, domina
   const totalFansAfter = coreFansAfter + casualFansAfter;
 
   return {
-    splitRule,
+    splitRule: adjustedSplitRule,
     coreFansBefore,
     casualFansBefore,
     coreFanChange: coreFansAfter - coreFansBefore,
@@ -896,20 +996,32 @@ function simulateRelease(artistProfile, genreName, themeName) {
   const casualFansBefore = artistProfile.casualFans;
   const momentumBefore = artistProfile.momentum;
   const expectation = getExpectation(dominantGenreBefore, genreName, spectrumBefore, song.finalScore);
+  const fatigue = getReleaseFatigue(artistProfile.releaseHistory, genreName, themeName, song.finalScore);
   const subtypeAdjustment = getSubtypeAdjustment(expectation, quality.band.label);
   const offGenreFriction = getOffGenreFriction(expectation, dominantGenreWeightBefore, quality.band.label);
-  const baseFanChangeBeforeMomentum = quality.band.fanBonus + expectation.modifier + subtypeAdjustment + offGenreFriction.adjustment;
+  const baseFanChangeBeforeFatigue = quality.band.fanBonus + expectation.modifier + subtypeAdjustment + offGenreFriction.adjustment;
+  const fatigueAdjustment = getFatigueAdjustment(fatigue.fatigueScore, baseFanChangeBeforeFatigue);
+  const fatigueCoreBias = getFatigueCoreBias(fatigue.fatigueScore, baseFanChangeBeforeFatigue + fatigueAdjustment);
+  const baseFanChangeBeforeMomentum = baseFanChangeBeforeFatigue + fatigueAdjustment;
   const momentumAdjustment = getMomentumAdjustment(momentumBefore, baseFanChangeBeforeMomentum);
   const baseFanChange = baseFanChangeBeforeMomentum + momentumAdjustment;
-  const audienceChange = applyAudienceSegmentation(artistProfile, expectation, baseFanChange, dominantGenreWeightBefore);
+  const audienceChange = applyAudienceSegmentation(
+    artistProfile,
+    expectation,
+    baseFanChange,
+    dominantGenreWeightBefore,
+    fatigueCoreBias,
+  );
   const fanChangeBand = getFanChangeBand(audienceChange.totalFanChange);
   const fanReaction = buildFanReaction(expectation, audienceChange.totalFanChange, audienceChange);
   const fansAfter = audienceChange.totalFansAfter;
   const updatedWeights = updateGenreWeights(artistProfile.genreWeights, genreName);
   const updatedSpectrum = updateArtistSpectrum(spectrumBefore, song.finalScore);
   const dominantGenreAfter = getDominantGenre(updatedWeights);
-  const momentumChange = getMomentumChange(fanChangeBand, momentumBefore);
+  const rawMomentumChange = getMomentumChange(fanChangeBand, momentumBefore, 0);
+  const momentumChange = getMomentumChange(fanChangeBand, momentumBefore, fatigue.fatigueScore);
   const momentumAfter = clamp(momentumBefore + momentumChange, MOMENTUM_MIN, MOMENTUM_MAX);
+  const momentumSuppressedByFatigue = momentumChange < rawMomentumChange;
 
   artistProfile.genreWeights = updatedWeights;
   artistProfile.spectrum = updatedSpectrum;
@@ -927,11 +1039,22 @@ function simulateRelease(artistProfile, genreName, themeName) {
     qualityBand: quality.band.label,
     fanChange: audienceChange.totalFanChange,
     baseFanChange,
+    baseFanChangeBeforeFatigue,
     baseFanChangeBeforeMomentum,
     fanChangeBand,
     subtypeAdjustment,
     offGenreFrictionApplied: offGenreFriction.applied,
     offGenreAdjustment: offGenreFriction.adjustment,
+    fatigueRecentPattern: fatigue.recentPattern,
+    fatigueExactRepetition: fatigue.exactRepetition,
+    fatigueStyleRepetition: fatigue.styleRepetition,
+    fatigueExactMatches: fatigue.exactMatches,
+    fatigueStyleMatches: fatigue.styleMatches,
+    fatigueScore: fatigue.fatigueScore,
+    fatigueLabel: fatigue.label,
+    fatigueAdjustment,
+    fatigueCoreBias,
+    momentumSuppressedByFatigue,
     dominantGenreWeightBefore,
     momentumBefore,
     momentumAdjustment,
@@ -962,11 +1085,22 @@ function simulateRelease(artistProfile, genreName, themeName) {
     expectation,
     fanChange: audienceChange.totalFanChange,
     baseFanChange,
+    baseFanChangeBeforeFatigue,
     baseFanChangeBeforeMomentum,
     fanChangeBand,
     subtypeAdjustment,
     offGenreFrictionApplied: offGenreFriction.applied,
     offGenreAdjustment: offGenreFriction.adjustment,
+    fatigueRecentPattern: fatigue.recentPattern,
+    fatigueExactRepetition: fatigue.exactRepetition,
+    fatigueStyleRepetition: fatigue.styleRepetition,
+    fatigueExactMatches: fatigue.exactMatches,
+    fatigueStyleMatches: fatigue.styleMatches,
+    fatigueScore: fatigue.fatigueScore,
+    fatigueLabel: fatigue.label,
+    fatigueAdjustment,
+    fatigueCoreBias,
+    momentumSuppressedByFatigue,
     dominantGenreWeightBefore,
     momentumBefore,
     momentumAdjustment,
@@ -1020,6 +1154,7 @@ function printArtistProfile(artistProfile) {
   console.log(`Artist type: ${artistProfile.artistLabel}`);
   console.log(`Fans: ${artistProfile.fans}`);
   console.log(`Momentum: ${formatSigned(artistProfile.momentum)} (${getMomentumLabel(artistProfile.momentum)})`);
+  console.log(`Freshness: ${getCurrentFreshness(artistProfile.releaseHistory)}`);
   console.log(`Audience note: ${audienceProfile.label} (${formatPercent(audienceProfile.coreRatio)} core)`);
   console.log(`Genre identity: ${printWeights(artistProfile.genreWeights)}`);
   console.log(`Artist identity read: ${identityDescriptor}`);
@@ -1052,7 +1187,8 @@ function printReleaseResult(result, artistProfile, options = {}) {
   console.log(`Expectation result: ${result.expectation.outcome}`);
   console.log(`Spectrum distance: ${result.expectation.spectrumDistance}`);
   console.log(`Fan change: ${formatSigned(result.fanChange)}`);
-  console.log(`Base fan change: ${formatSigned(result.baseFanChangeBeforeMomentum)}`);
+  console.log(`Base fan change: ${formatSigned(result.baseFanChangeBeforeFatigue)}`);
+  console.log(`Freshness: ${result.fatigueLabel} (${formatSigned(result.fatigueAdjustment)})`);
   console.log(`Momentum: ${formatSigned(result.momentumBefore)} ${formatSigned(result.momentumAdjustment)} -> ${formatSigned(result.momentumAfter)} (${getMomentumLabel(result.momentumAfter)})`);
   console.log(`Fan change band: ${result.fanChangeBand}`);
   console.log(`Fan reaction: ${result.fanReaction}`);
@@ -1080,15 +1216,23 @@ function printReleaseResult(result, artistProfile, options = {}) {
     console.log(`Dominant genre weight before release: ${result.dominantGenreWeightBefore}`);
     console.log(`Genre friction applied: ${result.offGenreFrictionApplied ? "yes" : "no"}`);
     console.log(`Off-genre adjustment: ${formatSigned(result.offGenreAdjustment)}`);
+    console.log(`Recent release pattern checked: ${result.fatigueRecentPattern.length > 0 ? result.fatigueRecentPattern.join(" | ") : "none"}`);
+    console.log(`Fatigue state: ${result.fatigueLabel} (${result.fatigueScore})`);
+    console.log(`Exact repetition detected: ${result.fatigueExactRepetition ? "yes" : "no"} (${result.fatigueExactMatches})`);
+    console.log(`Style repetition detected: ${result.fatigueStyleRepetition ? "yes" : "no"} (${result.fatigueStyleMatches})`);
+    console.log(`Fatigue adjustment: ${formatSigned(result.fatigueAdjustment)}`);
+    console.log(`Fatigue core-bias adjustment: ${result.fatigueCoreBias > 0 ? `+${Math.round(result.fatigueCoreBias * 100)}% core` : "none"}`);
     console.log(`Momentum before release: ${formatSigned(result.momentumBefore)}`);
     console.log(`Core fans before release: ${result.coreFansBefore}`);
     console.log(`Casual fans before release: ${result.casualFansBefore}`);
+    console.log(`Base fan change before fatigue: ${formatSigned(result.baseFanChangeBeforeFatigue)}`);
     console.log(`Base fan change before momentum: ${formatSigned(result.baseFanChangeBeforeMomentum)}`);
     console.log(`Momentum adjustment: ${formatSigned(result.momentumAdjustment)}`);
     console.log(`Base total fan change: ${formatSigned(result.baseFanChange)}`);
     console.log(`Core fan change: ${formatSigned(result.coreFanChange)}`);
     console.log(`Casual fan change: ${formatSigned(result.casualFanChange)}`);
     console.log(`Total final fan change: ${formatSigned(result.fanChange)}`);
+    console.log(`Momentum suppressed by fatigue: ${result.momentumSuppressedByFatigue ? "yes" : "no"}`);
     console.log(`Momentum change after release: ${formatSigned(result.momentumChange)}`);
     console.log(`Momentum after release: ${formatSigned(result.momentumAfter)}`);
     console.log(`Core fans after release: ${result.coreFansAfter}`);
