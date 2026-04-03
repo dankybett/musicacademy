@@ -532,11 +532,19 @@ function getMomentumAdjustment(momentum, baseFanChangeBeforeMomentum) {
   }
 
   if (baseFanChangeBeforeMomentum >= 4) {
-    return momentum > 0 ? momentum : 0;
+    if (momentum >= 2) {
+      return 2;
+    }
+
+    return momentum > 0 ? 1 : 0;
   }
 
   if (baseFanChangeBeforeMomentum <= -4) {
-    return momentum < 0 ? momentum : 0;
+    if (momentum <= -2) {
+      return -2;
+    }
+
+    return momentum < 0 ? -1 : 0;
   }
 
   if (baseFanChangeBeforeMomentum > 0) {
@@ -559,7 +567,35 @@ function getMomentumChange(fanChangeBand, momentumBefore) {
     return momentumBefore < MOMENTUM_MAX ? 1 : 0;
   }
 
+  if (fanChangeBand === "positive") {
+    if (momentumBefore < 0) {
+      return 1;
+    }
+
+    if (momentumBefore === 0) {
+      return 1;
+    }
+
+    return 0;
+  }
+
+  if (fanChangeBand === "negative") {
+    if (momentumBefore > 0) {
+      return -1;
+    }
+
+    if (momentumBefore > MOMENTUM_MIN) {
+      return -1;
+    }
+
+    return 0;
+  }
+
   if (fanChangeBand === "strongly negative") {
+    if (momentumBefore >= 2) {
+      return -2;
+    }
+
     return momentumBefore > MOMENTUM_MIN ? -1 : 0;
   }
 
