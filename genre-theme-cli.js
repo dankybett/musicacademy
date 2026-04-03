@@ -102,6 +102,12 @@ const MILD_AUDIENCE_SPLIT_OVERRIDES = {
   },
 };
 
+const OFF_GENRE_FRICTION_RULES = {
+  close_mild: { base: -1, strongIdentityPenalty: -1, veryStrongIdentityPenalty: 0 },
+  medium_mild: { base: -1, strongIdentityPenalty: -1, veryStrongIdentityPenalty: -1 },
+  risky_mild: { base: 0, strongIdentityPenalty: -1, veryStrongIdentityPenalty: -1 },
+};
+
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
@@ -460,6 +466,42 @@ function getSubtypeAdjustment(expectation, qualityBandLabel) {
   return table[qualityBandLabel] ?? 0;
 }
 
+function getOffGenreFriction(expectation, dominantGenreWeight, qualityBandLabel) {
+  if (expectation.sameGenre || expectation.outcome !== "mild deviation") {
+    return {
+      applied: false,
+      adjustment: 0,
+    };
+  }
+
+  const rule = OFF_GENRE_FRICTION_RULES[expectation.subtype];
+  if (!rule) {
+    return {
+      applied: false,
+      adjustment: 0,
+    };
+  }
+
+  let adjustment = rule.base;
+
+  if (dominantGenreWeight >= 60) {
+    adjustment += rule.strongIdentityPenalty;
+  }
+
+  if (dominantGenreWeight >= 75) {
+    adjustment += rule.veryStrongIdentityPenalty;
+  }
+
+  if (qualityBandLabel === "Great") {
+    adjustment += 1;
+  }
+
+  return {
+    applied: adjustment !== 0,
+    adjustment,
+  };
+}
+
 function splitSignedTotal(total, primaryRatio) {
   if (total === 0) {
     return { primary: 0, secondary: 0 };
@@ -472,18 +514,46 @@ function splitSignedTotal(total, primaryRatio) {
   };
 }
 
-function getAudienceSplitRule(expectation, fanChange) {
+function getAudienceSplitRule(expectation, fanChange, dominantGenreWeight) {
   const direction = fanChange >= 0 ? "positive" : "negative";
+  let splitRule;
 
   if (expectation.outcome === "mild deviation") {
-    return MILD_AUDIENCE_SPLIT_OVERRIDES[expectation.subtype]?.[direction] || AUDIENCE_SPLIT_RULES[expectation.outcome][direction];
+    splitRule = MILD_AUDIENCE_SPLIT_OVERRIDES[expectation.subtype]?.[direction] || AUDIENCE_SPLIT_RULES[expectation.outcome][direction];
+  } else {
+    splitRule = AUDIENCE_SPLIT_RULES[expectation.outcome][direction];
   }
 
-  return AUDIENCE_SPLIT_RULES[expectation.outcome][direction];
+  if (direction === "positive" && expectation.outcome === "mild deviation" && !expectation.sameGenre) {
+    let coreBias = 0.08;
+
+    if (expectation.subtype === "medium_mild") {
+      coreBias += 0.04;
+    }
+
+    if (expectation.subtype === "risky_mild") {
+      coreBias += 0.06;
+    }
+
+    if (dominantGenreWeight >= 60) {
+      coreBias += 0.04;
+    }
+
+    if (dominantGenreWeight >= 75) {
+      coreBias += 0.02;
+    }
+
+    return {
+      core: clamp(splitRule.core + coreBias, 0.05, 0.9),
+      casual: clamp(splitRule.casual - coreBias, 0.1, 0.95),
+    };
+  }
+
+  return splitRule;
 }
 
-function applyAudienceSegmentation(artistProfile, expectation, fanChange) {
-  const splitRule = getAudienceSplitRule(expectation, fanChange);
+function applyAudienceSegmentation(artistProfile, expectation, fanChange, dominantGenreWeight) {
+  const splitRule = getAudienceSplitRule(expectation, fanChange, dominantGenreWeight);
   const split = splitSignedTotal(fanChange, splitRule.core);
   const coreFansBefore = artistProfile.coreFans;
   const casualFansBefore = artistProfile.casualFans;
@@ -709,14 +779,16 @@ function simulateRelease(artistProfile, genreName, themeName) {
   const descriptor = buildSongDescriptor(song);
   const quality = rollQuality();
   const dominantGenreBefore = getDominantGenre(artistProfile.genreWeights);
+  const dominantGenreWeightBefore = artistProfile.genreWeights[dominantGenreBefore];
   const spectrumBefore = artistProfile.spectrum;
   const fansBefore = artistProfile.fans;
   const coreFansBefore = artistProfile.coreFans;
   const casualFansBefore = artistProfile.casualFans;
   const expectation = getExpectation(dominantGenreBefore, genreName, spectrumBefore, song.finalScore);
   const subtypeAdjustment = getSubtypeAdjustment(expectation, quality.band.label);
-  const baseFanChange = quality.band.fanBonus + expectation.modifier + subtypeAdjustment;
-  const audienceChange = applyAudienceSegmentation(artistProfile, expectation, baseFanChange);
+  const offGenreFriction = getOffGenreFriction(expectation, dominantGenreWeightBefore, quality.band.label);
+  const baseFanChange = quality.band.fanBonus + expectation.modifier + subtypeAdjustment + offGenreFriction.adjustment;
+  const audienceChange = applyAudienceSegmentation(artistProfile, expectation, baseFanChange, dominantGenreWeightBefore);
   const fanChangeBand = getFanChangeBand(audienceChange.totalFanChange);
   const fanReaction = buildFanReaction(expectation, audienceChange.totalFanChange, audienceChange);
   const fansAfter = audienceChange.totalFansAfter;
@@ -741,6 +813,9 @@ function simulateRelease(artistProfile, genreName, themeName) {
     baseFanChange,
     fanChangeBand,
     subtypeAdjustment,
+    offGenreFrictionApplied: offGenreFriction.applied,
+    offGenreAdjustment: offGenreFriction.adjustment,
+    dominantGenreWeightBefore,
     fansAfter,
     coreFansBefore,
     casualFansBefore,
@@ -768,6 +843,9 @@ function simulateRelease(artistProfile, genreName, themeName) {
     baseFanChange,
     fanChangeBand,
     subtypeAdjustment,
+    offGenreFrictionApplied: offGenreFriction.applied,
+    offGenreAdjustment: offGenreFriction.adjustment,
+    dominantGenreWeightBefore,
     fanReaction,
     fansBefore,
     fansAfter,
@@ -871,6 +949,9 @@ function printReleaseResult(result, artistProfile, options = {}) {
     console.log(`Base expectation tier: ${result.expectation.baseOutcome}`);
     console.log(`Public expectation tier: ${result.expectation.outcome}`);
     console.log(`Subtype adjustment: ${formatSigned(result.subtypeAdjustment)}`);
+    console.log(`Dominant genre weight before release: ${result.dominantGenreWeightBefore}`);
+    console.log(`Genre friction applied: ${result.offGenreFrictionApplied ? "yes" : "no"}`);
+    console.log(`Off-genre adjustment: ${formatSigned(result.offGenreAdjustment)}`);
     console.log(`Core fans before release: ${result.coreFansBefore}`);
     console.log(`Casual fans before release: ${result.casualFansBefore}`);
     console.log(`Base total fan change: ${formatSigned(result.baseFanChange)}`);
