@@ -24,11 +24,64 @@ const TAGS = {
   "Jazz|Existential": "Abstract",
 };
 
+const ARTIST_TYPES = {
+  Pop: {
+    label: "Pop artist",
+    genreWeights: { Pop: 70, Metal: 15, Jazz: 15 },
+    spectrum: -3,
+    startingFans: 100,
+  },
+  Metal: {
+    label: "Metal artist",
+    genreWeights: { Pop: 15, Metal: 70, Jazz: 15 },
+    spectrum: 2,
+    startingFans: 100,
+  },
+  Jazz: {
+    label: "Jazz artist",
+    genreWeights: { Pop: 15, Metal: 15, Jazz: 70 },
+    spectrum: 3,
+    startingFans: 100,
+  },
+};
+
+const QUALITY_BANDS = [
+  { min: 3, max: 20, label: "Poor", fanBonus: -8 },
+  { min: 21, max: 35, label: "Decent", fanBonus: 2 },
+  { min: 36, max: 50, label: "Strong", fanBonus: 8 },
+  { min: 51, max: 60, label: "Great", fanBonus: 15 },
+];
+
+const EXPECTATION_MODIFIERS = {
+  "strong match": 6,
+  "mild deviation": -2,
+  "major deviation": -10,
+};
+
+const FAN_REACTIONS = {
+  "strong match": "Your audience loved this release.",
+  "mild deviation": "Some fans were unsure, but the song still connected.",
+  "major deviation": "This release challenged your audience's expectations.",
+};
+
 const SCORE_MIN = -5;
 const SCORE_MAX = 5;
+const GENRE_DRIFT_GAIN = 12;
+const GENRE_DRIFT_LOSS = 6;
+const HISTORY_LIMIT = 5;
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+function formatSigned(value) {
+  return value >= 0 ? `+${value}` : `${value}`;
+}
+
+function askQuestion(rl, prompt) {
+  return new Promise((resolve) => {
+    rl.question(prompt, resolve);
+  });
 }
 
 function getTag(genreName, themeName) {
@@ -49,7 +102,7 @@ function getMismatchDetails(genreName, themeName, isMatch) {
   if (hardMismatchPairs.has(pairKey)) {
     return {
       pairingKind: "hard mismatch",
-      mismatchShift: 3,
+      mismatchShift: 2,
     };
   }
 
@@ -65,8 +118,7 @@ function calculateSongIdentity(genreName, themeName) {
   const baseScore = genre.value + theme.value;
   const isMatch = genre.preference === theme.type;
   const mismatchDetails = getMismatchDetails(genreName, themeName, isMatch);
-  const mismatchShift = mismatchDetails.mismatchShift;
-  const finalScore = clamp(baseScore + mismatchShift, SCORE_MIN, SCORE_MAX);
+  const finalScore = clamp(baseScore + mismatchDetails.mismatchShift, SCORE_MIN, SCORE_MAX);
 
   return {
     genreName,
@@ -75,9 +127,8 @@ function calculateSongIdentity(genreName, themeName) {
     genreContribution: genre.value,
     themeContribution: theme.value,
     baseScore,
-    isMatch,
     pairingKind: mismatchDetails.pairingKind,
-    mismatchShift,
+    mismatchShift: mismatchDetails.mismatchShift,
     finalScore,
   };
 }
@@ -86,41 +137,41 @@ function getSpectrumDescriptor(score) {
   if (score <= -4) {
     return {
       colorLabel: "Mainstream",
-      interpretation: "locks into an immediate, crowd-friendly identity with almost no friction",
+      identityRead: "locks into an immediate, crowd-friendly identity with almost no friction",
     };
   }
 
   if (score <= -1) {
     return {
       colorLabel: "Accessible",
-      interpretation: "stays catchy and familiar, but carries enough bite to stand apart a little",
+      identityRead: "stays catchy and familiar, but carries enough bite to stand apart a little",
     };
   }
 
   if (score <= 1) {
     return {
       colorLabel: "Distinct",
-      interpretation: "feels recognizable at first, then reveals a quirk that gives it a clearer personality",
+      identityRead: "feels recognizable at first, then reveals a quirk that gives it a clearer personality",
     };
   }
 
   if (score <= 3) {
     return {
       colorLabel: "Art-Forward",
-      interpretation: "pushes beyond genre comfort and starts to feel intentionally off-center",
+      identityRead: "pushes beyond genre comfort and starts to feel intentionally off-center",
     };
   }
 
   if (score === 4) {
     return {
       colorLabel: "Experimental",
-      interpretation: "pushes to the edge of its genre identity and feels deliberately unstable or risky",
+      identityRead: "pushes to the edge of its genre identity and feels deliberately unstable or risky",
     };
   }
 
   return {
     colorLabel: "Extreme",
-    interpretation: "leans fully into a niche identity and reads as bold, extreme, or uncompromising",
+    identityRead: "leans fully into a niche identity and reads as bold, extreme, or uncompromising",
   };
 }
 
@@ -140,103 +191,257 @@ function getTagFlavor(tag) {
   return tagFlavors[tag] || "It carries a defined identity that feels easy to describe and remember.";
 }
 
-function buildInterpretation(result) {
-  const descriptor = getSpectrumDescriptor(result.finalScore);
-  const flavor = getTagFlavor(result.tag);
+function buildSongDescriptor(song) {
+  const spectrum = getSpectrumDescriptor(song.finalScore);
 
   return {
-    colorLabel: descriptor.colorLabel,
-    identityRead: descriptor.interpretation,
-    tagFlavor: flavor,
+    colorLabel: spectrum.colorLabel,
+    identityRead: spectrum.identityRead,
+    tagFlavor: getTagFlavor(song.tag),
   };
 }
 
 function renderSpectrumBar(score) {
   const slots = 11;
-  const markerIndex = score - SCORE_MIN;
+  const markerIndex = clamp(score, SCORE_MIN, SCORE_MAX) - SCORE_MIN;
   const cells = Array.from({ length: slots }, (_, index) => (index === markerIndex ? "^" : "-"));
-  return `Cohesive [${cells.join("")}] Unique`;
+  return `Mainstream [${cells.join("")}] Experimental`;
 }
 
-function printSelectionList(title, entries, valueKey, labelKey) {
-  console.log(`\n${title}`);
+function cloneWeights(weights) {
+  return {
+    Pop: weights.Pop,
+    Metal: weights.Metal,
+    Jazz: weights.Jazz,
+  };
+}
 
-  entries.forEach((name, index) => {
-    const item = valueKey === "genre" ? GENRES[name] : THEMES[name];
-    const secondaryLabel = labelKey === "preference" ? item.preference : item.type;
-    console.log(`${index + 1}. ${name} (${item.value}, ${labelKey} "${secondaryLabel}")`);
+function createArtistProfile(artistKey) {
+  const artistType = ARTIST_TYPES[artistKey];
+
+  return {
+    artistKey,
+    artistLabel: artistType.label,
+    genreWeights: cloneWeights(artistType.genreWeights),
+    spectrum: artistType.spectrum,
+    fans: artistType.startingFans,
+    releaseHistory: [],
+  };
+}
+
+function getDominantGenre(weights) {
+  return Object.entries(weights)
+    .sort((left, right) => {
+      if (right[1] !== left[1]) {
+        return right[1] - left[1];
+      }
+
+      return left[0].localeCompare(right[0]);
+    })[0][0];
+}
+
+function rollDie(sides) {
+  return Math.floor(Math.random() * sides) + 1;
+}
+
+function rollQuality() {
+  const rolls = [rollDie(20), rollDie(20), rollDie(20)];
+  const total = rolls.reduce((sum, value) => sum + value, 0);
+  const band = QUALITY_BANDS.find((entry) => total >= entry.min && total <= entry.max);
+
+  return {
+    rolls,
+    total,
+    band,
+  };
+}
+
+function getExpectation(dominantGenre, songGenre, artistSpectrum, songSpectrum) {
+  const sameGenre = dominantGenre === songGenre;
+  const spectrumDistance = Math.abs(artistSpectrum - songSpectrum);
+
+  let outcome = "mild deviation";
+
+  if (!sameGenre && spectrumDistance >= 5) {
+    outcome = "major deviation";
+  } else if (sameGenre && spectrumDistance <= 2) {
+    outcome = "strong match";
+  }
+
+  return {
+    outcome,
+    sameGenre,
+    spectrumDistance,
+    modifier: EXPECTATION_MODIFIERS[outcome],
+    reaction: FAN_REACTIONS[outcome],
+  };
+}
+
+function normalizeGenreWeights(weights) {
+  const genreNames = Object.keys(weights);
+  const total = genreNames.reduce((sum, name) => sum + weights[name], 0);
+  const normalized = {};
+  const remainders = [];
+  let assigned = 0;
+
+  genreNames.forEach((name) => {
+    const exact = total === 0 ? 100 / genreNames.length : (weights[name] / total) * 100;
+    const floored = Math.floor(exact);
+    normalized[name] = floored;
+    assigned += floored;
+    remainders.push({ name, remainder: exact - floored });
+  });
+
+  remainders.sort((left, right) => {
+    if (right.remainder !== left.remainder) {
+      return right.remainder - left.remainder;
+    }
+
+    return left.name.localeCompare(right.name);
+  });
+
+  let remaining = 100 - assigned;
+  let index = 0;
+
+  while (remaining > 0) {
+    normalized[remainders[index % remainders.length].name] += 1;
+    remaining -= 1;
+    index += 1;
+  }
+
+  return normalized;
+}
+
+function updateGenreWeights(currentWeights, releasedGenre) {
+  const nextWeights = cloneWeights(currentWeights);
+
+  Object.keys(nextWeights).forEach((genreName) => {
+    if (genreName === releasedGenre) {
+      nextWeights[genreName] += GENRE_DRIFT_GAIN;
+    } else {
+      nextWeights[genreName] = Math.max(0, nextWeights[genreName] - GENRE_DRIFT_LOSS);
+    }
+  });
+
+  return normalizeGenreWeights(nextWeights);
+}
+
+function updateArtistSpectrum(currentSpectrum, songSpectrum) {
+  return clamp(Math.round((currentSpectrum * 3 + songSpectrum) / 4), SCORE_MIN, SCORE_MAX);
+}
+
+function simulateRelease(artistProfile, genreName, themeName) {
+  const song = calculateSongIdentity(genreName, themeName);
+  const descriptor = buildSongDescriptor(song);
+  const quality = rollQuality();
+  const dominantGenreBefore = getDominantGenre(artistProfile.genreWeights);
+  const spectrumBefore = artistProfile.spectrum;
+  const fansBefore = artistProfile.fans;
+  const expectation = getExpectation(dominantGenreBefore, genreName, spectrumBefore, song.finalScore);
+  const fanChange = quality.band.fanBonus + expectation.modifier;
+  const fansAfter = Math.max(0, fansBefore + fanChange);
+  const updatedWeights = updateGenreWeights(artistProfile.genreWeights, genreName);
+  const updatedSpectrum = updateArtistSpectrum(spectrumBefore, song.finalScore);
+  const dominantGenreAfter = getDominantGenre(updatedWeights);
+
+  artistProfile.genreWeights = updatedWeights;
+  artistProfile.spectrum = updatedSpectrum;
+  artistProfile.fans = fansAfter;
+  artistProfile.releaseHistory.push({
+    releaseNumber: artistProfile.releaseHistory.length + 1,
+    genreName,
+    themeName,
+    tag: song.tag,
+    songScore: song.finalScore,
+    colorLabel: descriptor.colorLabel,
+    qualityBand: quality.band.label,
+    fanChange,
+    fansAfter,
+    dominantGenreBefore,
+    dominantGenreAfter,
+    spectrumBefore,
+    spectrumAfter: updatedSpectrum,
+    expectationOutcome: expectation.outcome,
+  });
+
+  return {
+    song,
+    descriptor,
+    quality,
+    dominantGenreBefore,
+    spectrumBefore,
+    expectation,
+    fanChange,
+    fansBefore,
+    fansAfter,
+    updatedWeights,
+    updatedSpectrum,
+    dominantGenreAfter,
+  };
+}
+
+function printWeights(weights) {
+  return `Pop ${weights.Pop} | Metal ${weights.Metal} | Jazz ${weights.Jazz}`;
+}
+
+function printReleaseHistory(releaseHistory) {
+  console.log("\nRecent releases");
+
+  if (releaseHistory.length === 0) {
+    console.log("No releases yet.");
+    return;
+  }
+
+  const recentEntries = releaseHistory.slice(-HISTORY_LIMIT);
+
+  recentEntries.forEach((entry) => {
+    console.log(
+      `#${entry.releaseNumber} ${entry.genreName} + ${entry.themeName} | ${entry.tag} | score ${formatSigned(entry.songScore)} | ${entry.colorLabel} | ${entry.qualityBand} | fans ${formatSigned(entry.fanChange)} -> ${entry.fansAfter}`,
+    );
+    console.log(
+      `   identity ${entry.dominantGenreBefore}/${formatSigned(entry.spectrumBefore)} -> ${entry.dominantGenreAfter}/${formatSigned(entry.spectrumAfter)} | ${entry.expectationOutcome}`,
+    );
   });
 }
 
-async function promptForChoice(rl, title, names, kind) {
-  const labelKey = kind === "genre" ? "preference" : "type";
-  printSelectionList(title, names, kind, labelKey);
-
-  while (true) {
-    const answer = await askQuestion(rl, `Choose a ${kind} by number: `);
-    const choiceNumber = Number.parseInt(answer.trim(), 10);
-
-    if (Number.isInteger(choiceNumber) && choiceNumber >= 1 && choiceNumber <= names.length) {
-      return names[choiceNumber - 1];
-    }
-
-    console.log(`Please enter a number from 1 to ${names.length}.`);
-  }
+function printArtistProfile(artistProfile) {
+  console.log("\nArtist Profile");
+  console.log(`Artist type: ${artistProfile.artistLabel}`);
+  console.log(`Fans: ${artistProfile.fans}`);
+  console.log(`Genre identity: ${printWeights(artistProfile.genreWeights)}`);
+  console.log(`Artist spectrum: ${formatSigned(artistProfile.spectrum)}`);
+  console.log(renderSpectrumBar(artistProfile.spectrum));
+  printReleaseHistory(artistProfile.releaseHistory);
 }
 
-function printResult(result) {
-  const matchLabel = result.isMatch ? "match" : "mismatch";
-  const shiftLabel = result.mismatchShift === 0 ? "no shift applied" : `+${result.mismatchShift} toward Unique`;
-  const descriptor = buildInterpretation(result);
-
-  console.log("\nSong Identity");
-  console.log(`Genre: ${result.genreName}`);
-  console.log(`Theme: ${result.themeName}`);
-  console.log(`Tag: ${result.tag}`);
-  console.log(`Genre contribution: ${formatSigned(result.genreContribution)}`);
-  console.log(`Theme contribution: ${formatSigned(result.themeContribution)}`);
-  console.log(`Pairing: ${matchLabel} (${result.pairingKind})`);
-  console.log(`Base spectrum score: ${formatSigned(result.baseScore)}`);
-  console.log(`Mismatch shift: ${shiftLabel}`);
-  console.log(`Final spectrum score: ${formatSigned(result.finalScore)}`);
-  console.log(`Color label: ${descriptor.colorLabel}`);
-  console.log(renderSpectrumBar(result.finalScore));
-  console.log(`Identity read: ${descriptor.identityRead}`);
-  console.log(`Tag flavor: ${descriptor.tagFlavor}`);
-}
-
-function formatSigned(value) {
-  return value >= 0 ? `+${value}` : `${value}`;
-}
-
-function askQuestion(rl, prompt) {
-  return new Promise((resolve) => {
-    rl.question(prompt, resolve);
-  });
-}
-
-function printDeveloperMatrix() {
-  console.log("\nDeveloper Mode: All Genre + Theme Pairings");
-
-  for (const genreName of Object.keys(GENRES)) {
-    for (const themeName of Object.keys(THEMES)) {
-      const result = calculateSongIdentity(genreName, themeName);
-      const descriptor = buildInterpretation(result);
-      console.log(
-        [
-          `${genreName} + ${themeName}`,
-          `Tag: ${result.tag}`,
-          `Base: ${formatSigned(result.baseScore)}`,
-          `Score: ${formatSigned(result.finalScore)}`,
-          `Color: ${descriptor.colorLabel}`,
-          result.isMatch ? "strong match" : `${result.pairingKind} (+${result.mismatchShift})`,
-          `Identity: ${descriptor.identityRead}`,
-          `Flavor: ${descriptor.tagFlavor}`,
-        ].join(" | "),
-      );
-      console.log(`  ${renderSpectrumBar(result.finalScore)}`);
-    }
-  }
+function printReleaseResult(result, artistProfile) {
+  console.log("\nRelease Result");
+  console.log(`Genre: ${result.song.genreName}`);
+  console.log(`Theme: ${result.song.themeName}`);
+  console.log(`Tag: ${result.song.tag}`);
+  console.log(`Song base score: ${formatSigned(result.song.baseScore)}`);
+  console.log(`Mismatch: ${result.song.pairingKind} (${result.song.mismatchShift === 0 ? "no shift" : `${formatSigned(result.song.mismatchShift)} toward Experimental`})`);
+  console.log(`Song spectrum score: ${formatSigned(result.song.finalScore)}`);
+  console.log(`Color label: ${result.descriptor.colorLabel}`);
+  console.log(renderSpectrumBar(result.song.finalScore));
+  console.log(`Identity read: ${result.descriptor.identityRead}`);
+  console.log(`Tag flavor: ${result.descriptor.tagFlavor}`);
+  console.log(`Dice rolls: ${result.quality.rolls.join(", ")}`);
+  console.log(`Quality total: ${result.quality.total}`);
+  console.log(`Quality band: ${result.quality.band.label}`);
+  console.log(`Artist dominant genre before release: ${result.dominantGenreBefore}`);
+  console.log(`Artist spectrum before release: ${formatSigned(result.spectrumBefore)}`);
+  console.log(renderSpectrumBar(result.spectrumBefore));
+  console.log(`Expectation result: ${result.expectation.outcome}`);
+  console.log(`Spectrum distance: ${result.expectation.spectrumDistance}`);
+  console.log(`Fan change: ${formatSigned(result.fanChange)}`);
+  console.log(`Fan reaction: ${result.expectation.reaction}`);
+  console.log(`Total fans: ${result.fansAfter}`);
+  console.log(`Updated genre identity: ${printWeights(result.updatedWeights)}`);
+  console.log(`Updated artist spectrum: ${formatSigned(result.updatedSpectrum)}`);
+  console.log(renderSpectrumBar(result.updatedSpectrum));
+  console.log(`Current dominant genre: ${result.dominantGenreAfter}`);
+  printReleaseHistory(artistProfile.releaseHistory);
 }
 
 function normalizeChoice(value, options) {
@@ -250,21 +455,30 @@ function normalizeChoice(value, options) {
 
 function parseCliArgs(argv) {
   if (argv.includes("--dev")) {
-    return { mode: "dev" };
+    const artistIndex = argv.indexOf("--artist");
+    const artistKey = artistIndex !== -1 ? normalizeChoice(argv[artistIndex + 1], Object.keys(ARTIST_TYPES)) : null;
+
+    return {
+      mode: "dev",
+      artistKey: artistKey || "Pop",
+    };
   }
 
   const runIndex = argv.indexOf("--run");
 
   if (runIndex !== -1) {
+    const artistIndex = argv.indexOf("--artist");
+    const artistKey = artistIndex !== -1 ? normalizeChoice(argv[artistIndex + 1], Object.keys(ARTIST_TYPES)) : null;
     const genreName = normalizeChoice(argv[runIndex + 1], Object.keys(GENRES));
     const themeName = normalizeChoice(argv[runIndex + 2], Object.keys(THEMES));
 
     if (!genreName || !themeName) {
-      throw new Error('Usage: node genre-theme-cli.js --run "<Genre>" "<Theme>"');
+      throw new Error('Usage: node genre-theme-cli.js --run "<Genre>" "<Theme>" [--artist "<ArtistType>"]');
     }
 
     return {
       mode: "single",
+      artistKey: artistKey || "Pop",
       genreName,
       themeName,
     };
@@ -273,9 +487,56 @@ function parseCliArgs(argv) {
   return { mode: "interactive" };
 }
 
+function printSelectionList(title, names, dataMap, secondaryKey) {
+  console.log(`\n${title}`);
+
+  names.forEach((name, index) => {
+    const item = dataMap[name];
+    console.log(`${index + 1}. ${name} (${item.value}, ${secondaryKey} "${item[secondaryKey]}")`);
+  });
+}
+
+async function promptForChoice(rl, title, names, dataMap, secondaryKey, label) {
+  printSelectionList(title, names, dataMap, secondaryKey);
+
+  while (true) {
+    const answer = await askQuestion(rl, `Choose a ${label} by number: `);
+    const choiceNumber = Number.parseInt(answer.trim(), 10);
+
+    if (Number.isInteger(choiceNumber) && choiceNumber >= 1 && choiceNumber <= names.length) {
+      return names[choiceNumber - 1];
+    }
+
+    console.log(`Please enter a number from 1 to ${names.length}.`);
+  }
+}
+
+async function promptForArtistType(rl) {
+  const artistKeys = Object.keys(ARTIST_TYPES);
+
+  console.log("\nStarting Artist Types");
+  artistKeys.forEach((artistKey, index) => {
+    const artist = ARTIST_TYPES[artistKey];
+    console.log(
+      `${index + 1}. ${artist.label} (weights: ${printWeights(artist.genreWeights)}, spectrum ${formatSigned(artist.spectrum)}, fans ${artist.startingFans})`,
+    );
+  });
+
+  while (true) {
+    const answer = await askQuestion(rl, "Choose a starting artist by number: ");
+    const choiceNumber = Number.parseInt(answer.trim(), 10);
+
+    if (Number.isInteger(choiceNumber) && choiceNumber >= 1 && choiceNumber <= artistKeys.length) {
+      return artistKeys[choiceNumber - 1];
+    }
+
+    console.log(`Please enter a number from 1 to ${artistKeys.length}.`);
+  }
+}
+
 async function promptForMode(rl) {
   console.log("\nModes");
-  console.log("1. Play");
+  console.log("1. Start career");
   console.log("2. Developer mode");
   console.log("3. Quit");
 
@@ -299,9 +560,9 @@ async function promptForMode(rl) {
   }
 }
 
-async function promptReplay(rl) {
+async function promptReleaseAgain(rl) {
   while (true) {
-    const answer = await askQuestion(rl, "\nRun again? (y/n): ");
+    const answer = await askQuestion(rl, "\nRelease another song? (y/n): ");
     const normalized = answer.trim().toLowerCase();
 
     if (normalized === "y" || normalized === "yes") {
@@ -316,28 +577,72 @@ async function promptReplay(rl) {
   }
 }
 
-async function runPlayMode(rl) {
+async function promptRunAgain(rl) {
+  while (true) {
+    const answer = await askQuestion(rl, "\nReturn to main menu? (y/n): ");
+    const normalized = answer.trim().toLowerCase();
+
+    if (normalized === "y" || normalized === "yes") {
+      return true;
+    }
+
+    if (normalized === "n" || normalized === "no") {
+      return false;
+    }
+
+    console.log("Please enter y or n.");
+  }
+}
+
+async function runCareerLoop(rl, artistKey) {
+  const artistProfile = createArtistProfile(artistKey);
   const genreNames = Object.keys(GENRES);
   const themeNames = Object.keys(THEMES);
-  const genreName = await promptForChoice(rl, "Genres", genreNames, "genre");
-  const themeName = await promptForChoice(rl, "Themes", themeNames, "theme");
-  const result = calculateSongIdentity(genreName, themeName);
+  let keepReleasing = true;
 
-  printResult(result);
+  console.log(`\nCareer started as ${artistProfile.artistLabel}.`);
+
+  while (keepReleasing) {
+    printArtistProfile(artistProfile);
+    const genreName = await promptForChoice(rl, "Genres", genreNames, GENRES, "preference", "genre");
+    const themeName = await promptForChoice(rl, "Themes", themeNames, THEMES, "type", "theme");
+    const result = simulateRelease(artistProfile, genreName, themeName);
+
+    printReleaseResult(result, artistProfile);
+    keepReleasing = await promptReleaseAgain(rl);
+  }
+}
+
+function printDeveloperMode(artistKey) {
+  const artistProfile = createArtistProfile(artistKey);
+
+  console.log(`\nDeveloper Mode: ${artistProfile.artistLabel}`);
+  printArtistProfile(artistProfile);
+
+  for (const genreName of Object.keys(GENRES)) {
+    for (const themeName of Object.keys(THEMES)) {
+      const result = simulateRelease(artistProfile, genreName, themeName);
+      printReleaseResult(result, artistProfile);
+    }
+  }
 }
 
 async function main() {
   const cliArgs = parseCliArgs(process.argv.slice(2));
 
   if (cliArgs.mode === "dev") {
-    console.log("Genre + Theme Identity Prototype");
-    printDeveloperMatrix();
+    console.log("Music Career Identity Prototype");
+    printDeveloperMode(cliArgs.artistKey);
     return;
   }
 
   if (cliArgs.mode === "single") {
-    console.log("Genre + Theme Identity Prototype");
-    printResult(calculateSongIdentity(cliArgs.genreName, cliArgs.themeName));
+    const artistProfile = createArtistProfile(cliArgs.artistKey);
+    const result = simulateRelease(artistProfile, cliArgs.genreName, cliArgs.themeName);
+
+    console.log("Music Career Identity Prototype");
+    printArtistProfile(createArtistProfile(cliArgs.artistKey));
+    printReleaseResult(result, artistProfile);
     return;
   }
 
@@ -346,26 +651,28 @@ async function main() {
     output: process.stdout,
   });
 
-  console.log("Genre + Theme Identity Prototype");
+  console.log("Music Career Identity Prototype");
 
   try {
-    let shouldContinue = true;
+    let keepRunning = true;
 
-    while (shouldContinue) {
+    while (keepRunning) {
       const mode = await promptForMode(rl);
 
       if (mode === "quit") {
-        shouldContinue = false;
+        keepRunning = false;
         continue;
       }
 
+      const artistKey = await promptForArtistType(rl);
+
       if (mode === "dev") {
-        printDeveloperMatrix();
+        printDeveloperMode(artistKey);
       } else {
-        await runPlayMode(rl);
+        await runCareerLoop(rl, artistKey);
       }
 
-      shouldContinue = await promptReplay(rl);
+      keepRunning = await promptRunAgain(rl);
     }
   } finally {
     rl.close();
