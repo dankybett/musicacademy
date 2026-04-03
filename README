@@ -1,266 +1,217 @@
-Build a simple CLI prototype for a music-making game. The purpose of this prototype is to test the interaction between:
+# Music Career CLI Prototype
 
-Genre
-Theme
-Spectrum shift between Cohesion and Uniqueness
-Tag assignment
-Legacy-style outcomes
+This repo currently contains a single-file Node CLI prototype for a music career simulation.
 
-Do not add any complex dice mechanics yet. The dice should only produce a raw quality score.
+Main entry point:
 
-Core design
+- `genre-theme-cli.js`
 
-The player creates a song by selecting:
+Run it with:
 
-1 Genre
-1 Theme
+```powershell
+node .\genre-theme-cli.js
+```
 
-The game then:
+Useful direct modes:
 
-Calculates base Cohesion and Uniqueness
-Applies a spectrum shift depending on whether the Genre and Theme are aligned or mismatched
-Assigns a Tag based on the Genre + Theme combination
-Rolls 3d20 for song quality
-Calculates outcome scores:
-Fans
-Critics
-Longevity
+```powershell
+node .\genre-theme-cli.js --run "Pop" "Love" --artist "Pop"
+node .\genre-theme-cli.js --dev --artist "Pop"
+```
 
-The prototype should clearly print every step so the system is easy to inspect and tune.
+## Current Prototype Scope
 
-Genres
+The prototype is testing:
 
-Use these three genres:
+- song identity from `Genre + Theme`
+- artist identity drift over repeated releases
+- fan reaction based on audience expectation
+- how mainstream vs experimental positioning evolves over time
 
-Pop: cohesion 8, uniqueness 2, preference "mainstream"
-Metal: cohesion 3, uniqueness 7, preference "edge"
-Jazz: cohesion 5, uniqueness 6, preference "experimental"
-Themes
+It is intentionally still text-only and single-file.
 
-Use these three themes:
+## Current Design Summary
 
-Love: cohesion +2, uniqueness -1, type "mainstream"
-Rebellion: cohesion -1, uniqueness +2, type "edge"
-Existential: cohesion -2, uniqueness +3, type "experimental"
-Spectrum shift rules
+### Song identity
 
-First calculate:
+Genres:
 
-cohesion = genre.cohesion + theme.cohesion_mod
-uniqueness = genre.uniqueness + theme.uniqueness_mod
+- `Pop = -4`, preference `mainstream`
+- `Metal = +2`, preference `edge`
+- `Jazz = +2`, preference `experimental`
 
-Then apply a spectrum shift:
+Themes:
 
-If genre.preference matches theme.type:
-no shift
-If they do not match:
-subtract 3 from cohesion
-add 3 to uniqueness
+- `Love = -3`, type `mainstream`
+- `Rebellion = +1`, type `edge`
+- `Existential = +4`, type `experimental`
 
-Clamp cohesion and uniqueness so they cannot go below 0.
+Song spectrum:
 
-This shift is meant to represent that mismatched genre/theme combinations become more unusual, not weaker.
+- `base_score = genre.value + theme.value`
+- match rules:
+  - strong match = `+0`
+  - soft mismatch = `+1`
+  - hard mismatch = `+2`
+- clamp final score to `-5..+5`
 
-Examples:
+Tags are fixed by a 3x3 lookup table.
 
-Pop + Love should stay strongly cohesive
-Metal + Love should shift toward uniqueness
-Jazz + Existential should stay naturally unique
-Tag assignment
+### Artist identity
 
-Assign exactly one tag for each Genre + Theme combination:
+The player starts as a `Pop`, `Metal`, or `Jazz` artist.
 
-Pop + Love = Anthemic
-Pop + Rebellion = Edgy Pop
-Pop + Existential = Melancholic Pop
-Metal + Love = Ironic Romance
-Metal + Rebellion = Pure Aggression
-Metal + Existential = Doom
-Jazz + Love = Smooth
-Jazz + Rebellion = Chaotic
-Jazz + Existential = Abstract
+Each artist has:
 
-The tag should be displayed prominently because this is one of the main things being tested in the prototype.
+- genre identity weights
+- current spectrum position
+- fan count
+- release history
 
-Dice
+Each release updates:
 
-Roll 3d20.
+- fans
+- genre weights
+- artist spectrum
+- recent release log
 
-The three dice should just be standard d20s with no special faces and no effect on cohesion or uniqueness.
+### Quality
 
-The only purpose of the dice in this prototype is to generate:
+Every song rolls `3d20`.
 
-quality = die1 + die2 + die3
+Quality bands:
 
-Display all three individual rolls and the total quality.
+- `Poor`
+- `Decent`
+- `Strong`
+- `Great`
 
-Ratios
+These feed fan change together with expectation.
 
-After cohesion and uniqueness are finalized, calculate:
+## Expectation System
 
-total_identity = cohesion + uniqueness
+Public expectation tiers shown to the player:
 
-If total_identity is 0, handle safely to avoid divide-by-zero.
+- `strong match`
+- `mild deviation`
+- `major deviation`
 
-Otherwise calculate:
+Internal expectation subtypes currently used:
 
-cohesion_ratio = cohesion / total_identity
-uniqueness_ratio = uniqueness / total_identity
+- `same_genre_close`
+- `close_mild`
+- `medium_mild`
+- `risky_mild`
+- `true_major_deviation`
 
-These ratios are used to determine what kind of reception the song gets.
+Important current rules:
 
-Base outcome formulas
+- `same_genre_close` is tighter than before
+  - distance `0..1` stays a strong match
+  - distance `2` is usually not a free strong match anymore
+- narrow carve-out exists so obviously core cases like `Pop artist -> Pop + Love` can still read as a true strong match
+- middle flexibility is active when artist spectrum is between `-1` and `+1`
+  - it can soften `major deviation -> mild deviation`
+  - this softened case becomes internal subtype `risky_mild`
+  - it should not broadly upgrade mild cases into strong matches
 
-Calculate:
+## Mild Deviation Patch
 
-fans = quality * cohesion_ratio * 10
-critics = quality * uniqueness_ratio * 10
+The most recent tuning pass split `mild deviation` into 3 internal behaviors:
 
-For longevity, do not use balance.
+- `close_mild`
+  - tolerated
+  - small upside only when quality is actually good
+- `medium_mild`
+  - uncertain / flatter
+  - tends to hover around neutral unless quality helps
+- `risky_mild`
+  - softened major deviation from the middle
+  - swingier and more quality-sensitive
 
-Instead, longevity should reward strong identity in either direction.
+Subtype adjustments are controlled by:
 
-Use:
+- `MILD_SUBTYPE_ADJUSTMENTS`
 
-identity_strength = abs(cohesion_ratio - uniqueness_ratio)
-longevity = quality * (0.5 + identity_strength) * 10
+Current values:
 
-This means:
+- `close_mild: Poor -1, Decent 0, Strong +2, Great +4`
+- `medium_mild: Poor -2, Decent 0, Strong +1, Great +2`
+- `risky_mild: Poor -4, Decent -1, Strong +3, Great +5`
 
-highly cohesive songs can have strong longevity as evergreen hits
-highly unique songs can have strong longevity as cult classics or influential works
-middle-of-the-road songs are less memorable
-Tags as legacy types
+## Genre Drift
 
-Each tag should represent a different kind of legacy or staying power.
+Genre drift is intentionally tunable near the top of the file.
 
-Use these tag modifiers and longevity rules:
+Current constants:
 
-Anthemic
+- `GENRE_GAIN = 8`
+- `GENRE_LOSS = 4`
+- `GENRE_MEMORY_FLOOR = 6`
 
-Represents an evergreen mass-appeal hit.
+Intent:
 
-fans x1.3
-critics x1.0
-longevity x1.4 if cohesion_ratio > 0.6, otherwise x0.9
-Edgy Pop
+- artist identity should evolve clearly
+- non-dominant genres should not collapse to `0` too quickly
+- old history should linger long enough to make reinvention feel like a transition, not a wipe
 
-Represents a flashy hit that burns bright and fades faster.
+## Developer Mode
 
-fans x1.5
-critics x1.1
-longevity x0.7
-Melancholic Pop
+Developer mode runs all 9 genre/theme combinations from a chosen starting artist and prints diagnostics.
 
-Represents a crossover classic with broad appeal and critical respect.
+Current useful dev output includes:
 
-fans x1.1
-critics x1.1
-longevity x1.5 if fans >= 150 and critics >= 150, otherwise x1.0
-Ironic Romance
+- whether genre matched dominant genre
+- spectrum distance
+- whether middle flexibility was active
+- internal expectation subtype
+- base expectation tier
+- public expectation tier
+- subtype adjustment
+- fan change
+- fan change band
+- reaction text
 
-Represents a cult-classic oddity.
+## Important Current Behavior To Preserve
 
-fans x0.85
-critics x1.4
-longevity x1.4 if uniqueness_ratio > 0.65, otherwise x1.0
-Pure Aggression
+If continuing work in a new Codex session, try not to break these:
 
-Represents a confrontational critical favorite with lower staying power.
+- strong matches feel rewarding
+- poor songs can still disappoint even in-lane
+- artist reinvention happens gradually through repeated releases
+- middle-spectrum artists have more freedom, but not automatic safety
+- risky songs can still land if quality is strong
+- replay loop and single-file CLI structure stay intact
 
-fans x0.8
-critics x1.5
-longevity x0.85
-Doom
+## Recommended Next Areas
 
-Represents a heavy, influential landmark work.
+Likely sensible next experiments:
 
-fans x0.8
-critics x1.5
-longevity x1.5 if uniqueness_ratio > 0.7, otherwise x1.1
-Smooth
+- better identity readouts beyond dominant genre weight alone
+- release timeline / year / era progression
+- fan subgroups with different preferences
+- tag-specific modifiers
+- album releases instead of single songs only
+- better balancing of `same_genre_close` vs `close_mild`
 
-Represents a warm, replayable classic.
+## Handover Notes For A New Codex Session
 
-fans x1.2
-critics x1.0
-longevity x1.3 if cohesion_ratio > 0.55, otherwise x1.0
-Chaotic
+If you start a fresh session, the most important file to inspect first is:
 
-Represents a daring, unstable experiment.
+- `genre-theme-cli.js`
 
-fans x0.75
-critics x1.45
-longevity x1.25 if uniqueness_ratio > 0.65, otherwise x0.95
-Abstract
+Look near the top of the file for the main tuning knobs:
 
-Represents an influential cult classic.
+- genres
+- themes
+- artist types
+- expectation modifiers
+- mild subtype adjustments
+- genre drift constants
 
-fans x0.7
-critics x1.6
-longevity x1.6 if uniqueness_ratio > 0.7, otherwise x1.0
+When making changes, prefer patching the current helper structure rather than rewriting the whole file. The current prototype has already been tuned across multiple iterations, especially around:
 
-Apply tag modifiers after calculating the base Fans, Critics, and Longevity scores.
-
-Round final displayed values to whole numbers or one decimal place.
-
-Prototype goals
-
-This is not meant to be a full game yet. It is meant to help answer these questions:
-
-Does Genre + Theme feel meaningfully different?
-Does the spectrum shift create intuitive identity changes?
-Do Tags feel like distinct legacy archetypes?
-Do the outcomes feel thematic and readable?
-
-The code should be structured so I can later add:
-
-special dice
-tag-synergy dice
-more genres
-more themes
-career progression
-Interface requirements
-
-Make it CLI/text-based only.
-
-The user flow should be:
-
-Show available Genres
-Let player choose one
-Show available Themes
-Let player choose one
-Print:
-selected genre
-selected theme
-base cohesion and uniqueness
-whether there was a match or mismatch
-the spectrum shift applied
-final cohesion and uniqueness
-assigned tag
-Roll 3d20 and show each roll
-Show:
-total quality
-cohesion_ratio
-uniqueness_ratio
-base fans/critics/longevity
-tag modifiers applied
-final fans/critics/longevity
-Print a short interpretation line such as:
-"Mainstream hit with staying power"
-"Critics' darling and future cult classic"
-"Flashy success but unlikely to last"
-Implementation notes
-
-Use clean, readable code with:
-
-small helper functions
-simple data structures
-comments explaining the formulas
-easy-to-edit constants for tuning values
-
-Please implement this in a single file first.
-
-At the end, allow the user to play again without restarting the program.
-
-Also include a small developer/testing mode that can run all 9 Genre + Theme combinations once each and print the resulting tags and stats, so I can quickly inspect whether the system feels balanced.
+- middle flexibility
+- risky pivots
+- mild deviation texture
+- gradual artist identity drift

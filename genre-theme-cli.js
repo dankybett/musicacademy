@@ -70,6 +70,37 @@ const GENRE_GAIN = 8;
 const GENRE_LOSS = 4;
 const GENRE_MEMORY_FLOOR = 6;
 const HISTORY_LIMIT = 5;
+const STARTING_CORE_RATIO = 0.3;
+
+const AUDIENCE_SPLIT_RULES = {
+  "strong match": {
+    positive: { core: 0.28, casual: 0.72 },
+    negative: { core: 0.4, casual: 0.6 },
+  },
+  "mild deviation": {
+    positive: { core: 0.62, casual: 0.38 },
+    negative: { core: 0.28, casual: 0.72 },
+  },
+  "major deviation": {
+    positive: { core: 0.72, casual: 0.28 },
+    negative: { core: 0.18, casual: 0.82 },
+  },
+};
+
+const MILD_AUDIENCE_SPLIT_OVERRIDES = {
+  close_mild: {
+    positive: { core: 0.56, casual: 0.44 },
+    negative: { core: 0.34, casual: 0.66 },
+  },
+  medium_mild: {
+    positive: { core: 0.68, casual: 0.32 },
+    negative: { core: 0.26, casual: 0.74 },
+  },
+  risky_mild: {
+    positive: { core: 0.78, casual: 0.22 },
+    negative: { core: 0.22, casual: 0.78 },
+  },
+};
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -219,6 +250,8 @@ function cloneWeights(weights) {
 
 function createArtistProfile(artistKey) {
   const artistType = ARTIST_TYPES[artistKey];
+  const coreFans = Math.round(artistType.startingFans * STARTING_CORE_RATIO);
+  const casualFans = Math.max(0, artistType.startingFans - coreFans);
 
   return {
     artistKey,
@@ -226,6 +259,8 @@ function createArtistProfile(artistKey) {
     genreWeights: cloneWeights(artistType.genreWeights),
     spectrum: artistType.spectrum,
     fans: artistType.startingFans,
+    coreFans,
+    casualFans,
     releaseHistory: [],
   };
 }
@@ -425,102 +460,248 @@ function getSubtypeAdjustment(expectation, qualityBandLabel) {
   return table[qualityBandLabel] ?? 0;
 }
 
-function buildFanReaction(expectation, fanChange) {
+function splitSignedTotal(total, primaryRatio) {
+  if (total === 0) {
+    return { primary: 0, secondary: 0 };
+  }
+
+  const primary = total > 0 ? Math.round(total * primaryRatio) : Math.ceil(total * primaryRatio);
+  return {
+    primary,
+    secondary: total - primary,
+  };
+}
+
+function getAudienceSplitRule(expectation, fanChange) {
+  const direction = fanChange >= 0 ? "positive" : "negative";
+
+  if (expectation.outcome === "mild deviation") {
+    return MILD_AUDIENCE_SPLIT_OVERRIDES[expectation.subtype]?.[direction] || AUDIENCE_SPLIT_RULES[expectation.outcome][direction];
+  }
+
+  return AUDIENCE_SPLIT_RULES[expectation.outcome][direction];
+}
+
+function applyAudienceSegmentation(artistProfile, expectation, fanChange) {
+  const splitRule = getAudienceSplitRule(expectation, fanChange);
+  const split = splitSignedTotal(fanChange, splitRule.core);
+  const coreFansBefore = artistProfile.coreFans;
+  const casualFansBefore = artistProfile.casualFans;
+  const coreFansAfter = Math.max(0, coreFansBefore + split.primary);
+  const casualFansAfter = Math.max(0, casualFansBefore + split.secondary);
+  const totalFansAfter = coreFansAfter + casualFansAfter;
+
+  return {
+    splitRule,
+    coreFansBefore,
+    casualFansBefore,
+    coreFanChange: coreFansAfter - coreFansBefore,
+    casualFanChange: casualFansAfter - casualFansBefore,
+    coreFansAfter,
+    casualFansAfter,
+    totalFansAfter,
+    totalFanChange: totalFansAfter - (coreFansBefore + casualFansBefore),
+  };
+}
+
+function getAudienceProfile(coreFans, casualFans) {
+  const totalFans = coreFans + casualFans;
+
+  if (totalFans === 0) {
+    return {
+      label: "No audience left",
+      coreRatio: 0,
+    };
+  }
+
+  const coreRatio = coreFans / totalFans;
+
+  if (coreRatio < 0.22) {
+    return {
+      label: "Very casual-heavy audience",
+      coreRatio,
+    };
+  }
+
+  if (coreRatio < 0.34) {
+    return {
+      label: "Casual-heavy audience",
+      coreRatio,
+    };
+  }
+
+  if (coreRatio < 0.46) {
+    return {
+      label: "Broad audience",
+      coreRatio,
+    };
+  }
+
+  if (coreRatio < 0.58) {
+    return {
+      label: "Mixed audience",
+      coreRatio,
+    };
+  }
+
+  if (coreRatio < 0.72) {
+    return {
+      label: "Loyal audience",
+      coreRatio,
+    };
+  }
+
+  return {
+    label: "Core-driven audience",
+    coreRatio,
+  };
+}
+
+function getAudienceNote(coreFans, casualFans) {
+  return getAudienceProfile(coreFans, casualFans).label;
+}
+
+function formatPercent(value) {
+  return `${Math.round(value * 100)}%`;
+}
+
+function getAudienceShiftText(coreFanChange, casualFanChange) {
+  if (coreFanChange > 0 && casualFanChange > 0) {
+    if (casualFanChange > coreFanChange) {
+      return "Broad approval leaned casual.";
+    }
+
+    if (coreFanChange > casualFanChange) {
+      return "Support leaned core.";
+    }
+
+    return "Both audience segments grew.";
+  }
+
+  if (coreFanChange >= 0 && casualFanChange < 0) {
+    return "Core held while casuals pulled back.";
+  }
+
+  if (coreFanChange < 0 && casualFanChange >= 0) {
+    return "Casuals held while core slipped.";
+  }
+
+  if (coreFanChange === 0 && casualFanChange === 0) {
+    return "Both audience segments held steady.";
+  }
+
+  if (coreFanChange < 0 && casualFanChange < 0) {
+    if (Math.abs(casualFanChange) > Math.abs(coreFanChange)) {
+      return "Casual drop-off hit harder than core losses.";
+    }
+
+    if (Math.abs(coreFanChange) > Math.abs(casualFanChange)) {
+      return "Core support softened more than the casual edge.";
+    }
+
+    return "Both audience segments pulled back.";
+  }
+
+  return "Audience response split across core and casual fans.";
+}
+
+function buildAudienceReactionTag(coreFanChange, casualFanChange) {
+  if (coreFanChange > 0 && casualFanChange <= 0) {
+    return "Your loyal listeners were the ones who stayed with it.";
+  }
+
+  if (coreFanChange >= 0 && casualFanChange < 0) {
+    return "The casual edge dropped off first while your core mostly held.";
+  }
+
+  if (coreFanChange > casualFanChange && coreFanChange > 0) {
+    return "The response was driven more by loyal listeners than by broad reach.";
+  }
+
+  if (casualFanChange > coreFanChange && casualFanChange > 0) {
+    return "Most of the lift came from broader casual appeal.";
+  }
+
+  if (coreFanChange < 0 && casualFanChange < coreFanChange) {
+    return "Casual listeners took the miss harder than your core did.";
+  }
+
+  return "";
+}
+
+function buildFanReaction(expectation, fanChange, audienceChange) {
   const band = getFanChangeBand(fanChange);
+  let reaction;
 
   if (expectation.outcome === "strong match") {
     if (band === "strongly negative" || band === "negative") {
-      return "Your audience expected this to connect, so the weak response felt disappointing.";
+      reaction = "Your audience expected this to connect, so the weak response felt disappointing.";
+    } else if (band === "neutral/mixed") {
+      reaction = "This fit your lane, but it landed more softly than your audience expected.";
+    } else if (band === "positive") {
+      reaction = "Your audience responded well to a release that felt true to your identity.";
+    } else {
+      reaction = "Your audience loved this release and it reinforced exactly who you are.";
     }
-
-    if (band === "neutral/mixed") {
-      return "This fit your lane, but it landed more softly than your audience expected.";
-    }
-
-    if (band === "positive") {
-      return "Your audience responded well to a release that felt true to your identity.";
-    }
-
-    return "Your audience loved this release and it reinforced exactly who you are.";
-  }
-
-  if (expectation.outcome === "mild deviation") {
+  } else if (expectation.outcome === "mild deviation") {
     if (expectation.subtype === "close_mild") {
       if (band === "strongly negative" || band === "negative") {
-        return "This was close enough to your lane to feel plausible, which made the weak response more noticeable.";
+        reaction = "This was close enough to your lane to feel plausible, which made the weak response more noticeable.";
+      } else if (band === "neutral/mixed") {
+        reaction = "Your audience mostly treated this as part of your range, even if the response stayed cautious.";
+      } else if (band === "positive") {
+        reaction = "Your audience treated this as part of your range, and it landed well.";
+      } else {
+        reaction = "Your audience accepted the variation easily and rewarded it like a natural extension of your sound.";
       }
-
-      if (band === "neutral/mixed") {
-        return "Your audience mostly treated this as part of your range, even if the response stayed cautious.";
-      }
-
-      if (band === "positive") {
-        return "Your audience treated this as part of your range, and it landed well.";
-      }
-
-      return "Your audience accepted the variation easily and rewarded it like a natural extension of your sound.";
-    }
-
-    if (expectation.subtype === "medium_mild") {
+    } else if (expectation.subtype === "medium_mild") {
       if (band === "strongly negative" || band === "negative") {
-        return "The detour felt noticeable, and the weak landing gave your audience reason to pull back.";
+        reaction = "The detour felt noticeable, and the weak landing gave your audience reason to pull back.";
+      } else if (band === "neutral/mixed") {
+        reaction = "The detour was tolerated, but your audience still seems uncertain about it.";
+      } else if (band === "positive") {
+        reaction = "The detour worked better than expected, and your audience gave it some room.";
+      } else {
+        reaction = "A noticeable pivot landed cleanly enough that your audience was willing to follow it.";
       }
-
-      if (band === "neutral/mixed") {
-        return "The detour was tolerated, but your audience still seems uncertain about it.";
-      }
-
-      if (band === "positive") {
-        return "The detour worked better than expected, and your audience gave it some room.";
-      }
-
-      return "A noticeable pivot landed cleanly enough that your audience was willing to follow it.";
-    }
-
-    if (expectation.subtype === "risky_mild") {
+    } else if (expectation.subtype === "risky_mild") {
       if (band === "strongly negative" || band === "negative") {
-        return "Your audience accepted the risk in theory, but the release still lost them.";
+        reaction = "Your audience accepted the risk in theory, but the release still lost them.";
+      } else if (band === "neutral/mixed") {
+        reaction = "The gamble stayed afloat, but your audience still sounds divided on the move.";
+      } else if (band === "positive") {
+        reaction = "The gamble paid off and your audience seemed willing to follow you.";
+      } else {
+        reaction = "You pushed hard against your established image, and the audience rewarded the risk.";
       }
-
-      if (band === "neutral/mixed") {
-        return "The gamble stayed afloat, but your audience still sounds divided on the move.";
-      }
-
-      if (band === "positive") {
-        return "The gamble paid off and your audience seemed willing to follow you.";
-      }
-
-      return "You pushed hard against your established image, and the audience rewarded the risk.";
+    } else if (band === "strongly negative") {
+      reaction = "Your audience tolerated the pivot in theory, but the release still lost them hard.";
+    } else if (band === "negative") {
+      reaction = "The variation felt shaky, and a noticeable part of your audience pulled back.";
+    } else if (band === "neutral/mixed") {
+      reaction = "The detour was tolerated, but your audience still seems uncertain about it.";
+    } else if (band === "positive") {
+      reaction = "The variation connected well enough that your audience seemed open to the shift.";
+    } else {
+      reaction = "The gamble paid off and your audience rewarded the range in your sound.";
     }
-
-    if (band === "strongly negative") {
-      return "Your audience tolerated the pivot in theory, but the release still lost them hard.";
-    }
-
-    if (band === "negative") {
-      return "The variation felt shaky, and a noticeable part of your audience pulled back.";
-    }
-
-    if (band === "neutral/mixed") {
-      return "The detour was tolerated, but your audience still seems uncertain about it.";
-    }
-
-    if (band === "positive") {
-      return "The variation connected well enough that your audience seemed open to the shift.";
-    }
-
-    return "The gamble paid off and your audience rewarded the range in your sound.";
+  } else if (band === "very positive" || band === "positive") {
+    reaction = "This was a real gamble, but strong execution convinced more fans than expected.";
+  } else if (band === "neutral/mixed") {
+    reaction = "This release pushed against audience expectations, but the fallout stayed manageable.";
+  } else {
+    reaction = "This release challenged your audience's expectations and the backlash was real.";
   }
 
-  if (band === "very positive" || band === "positive") {
-    return "This was a real gamble, but strong execution convinced more fans than expected.";
+  const audienceTag = audienceChange
+    ? buildAudienceReactionTag(audienceChange.coreFanChange, audienceChange.casualFanChange)
+    : "";
+
+  if (audienceTag) {
+    return `${reaction} ${audienceTag}`;
   }
 
-  if (band === "neutral/mixed") {
-    return "This release pushed against audience expectations, but the fallout stayed manageable.";
-  }
-
-  return "This release challenged your audience's expectations and the backlash was real.";
+  return reaction;
 }
 
 function simulateRelease(artistProfile, genreName, themeName) {
@@ -530,12 +711,15 @@ function simulateRelease(artistProfile, genreName, themeName) {
   const dominantGenreBefore = getDominantGenre(artistProfile.genreWeights);
   const spectrumBefore = artistProfile.spectrum;
   const fansBefore = artistProfile.fans;
+  const coreFansBefore = artistProfile.coreFans;
+  const casualFansBefore = artistProfile.casualFans;
   const expectation = getExpectation(dominantGenreBefore, genreName, spectrumBefore, song.finalScore);
   const subtypeAdjustment = getSubtypeAdjustment(expectation, quality.band.label);
-  const fanChange = quality.band.fanBonus + expectation.modifier + subtypeAdjustment;
-  const fanChangeBand = getFanChangeBand(fanChange);
-  const fanReaction = buildFanReaction(expectation, fanChange);
-  const fansAfter = Math.max(0, fansBefore + fanChange);
+  const baseFanChange = quality.band.fanBonus + expectation.modifier + subtypeAdjustment;
+  const audienceChange = applyAudienceSegmentation(artistProfile, expectation, baseFanChange);
+  const fanChangeBand = getFanChangeBand(audienceChange.totalFanChange);
+  const fanReaction = buildFanReaction(expectation, audienceChange.totalFanChange, audienceChange);
+  const fansAfter = audienceChange.totalFansAfter;
   const updatedWeights = updateGenreWeights(artistProfile.genreWeights, genreName);
   const updatedSpectrum = updateArtistSpectrum(spectrumBefore, song.finalScore);
   const dominantGenreAfter = getDominantGenre(updatedWeights);
@@ -543,6 +727,8 @@ function simulateRelease(artistProfile, genreName, themeName) {
   artistProfile.genreWeights = updatedWeights;
   artistProfile.spectrum = updatedSpectrum;
   artistProfile.fans = fansAfter;
+  artistProfile.coreFans = audienceChange.coreFansAfter;
+  artistProfile.casualFans = audienceChange.casualFansAfter;
   artistProfile.releaseHistory.push({
     releaseNumber: artistProfile.releaseHistory.length + 1,
     genreName,
@@ -551,10 +737,17 @@ function simulateRelease(artistProfile, genreName, themeName) {
     songScore: song.finalScore,
     colorLabel: descriptor.colorLabel,
     qualityBand: quality.band.label,
-    fanChange,
+    fanChange: audienceChange.totalFanChange,
+    baseFanChange,
     fanChangeBand,
     subtypeAdjustment,
     fansAfter,
+    coreFansBefore,
+    casualFansBefore,
+    coreFanChange: audienceChange.coreFanChange,
+    casualFanChange: audienceChange.casualFanChange,
+    coreFansAfter: audienceChange.coreFansAfter,
+    casualFansAfter: audienceChange.casualFansAfter,
     dominantGenreBefore,
     dominantGenreAfter,
     spectrumBefore,
@@ -571,12 +764,19 @@ function simulateRelease(artistProfile, genreName, themeName) {
     dominantGenreBefore,
     spectrumBefore,
     expectation,
-    fanChange,
+    fanChange: audienceChange.totalFanChange,
+    baseFanChange,
     fanChangeBand,
     subtypeAdjustment,
     fanReaction,
     fansBefore,
     fansAfter,
+    coreFansBefore,
+    casualFansBefore,
+    coreFanChange: audienceChange.coreFanChange,
+    casualFanChange: audienceChange.casualFanChange,
+    coreFansAfter: audienceChange.coreFansAfter,
+    casualFansAfter: audienceChange.casualFansAfter,
     updatedWeights,
     updatedSpectrum,
     dominantGenreAfter,
@@ -610,10 +810,12 @@ function printReleaseHistory(releaseHistory) {
 function printArtistProfile(artistProfile) {
   const dominantGenre = getDominantGenre(artistProfile.genreWeights);
   const identityDescriptor = getArtistIdentityDescriptor(dominantGenre, artistProfile.spectrum);
+  const audienceProfile = getAudienceProfile(artistProfile.coreFans, artistProfile.casualFans);
 
   console.log("\nArtist Profile");
   console.log(`Artist type: ${artistProfile.artistLabel}`);
   console.log(`Fans: ${artistProfile.fans}`);
+  console.log(`Audience note: ${audienceProfile.label} (${formatPercent(audienceProfile.coreRatio)} core)`);
   console.log(`Genre identity: ${printWeights(artistProfile.genreWeights)}`);
   console.log(`Artist identity read: ${identityDescriptor}`);
   console.log(`Artist spectrum: ${formatSigned(artistProfile.spectrum)}`);
@@ -623,6 +825,7 @@ function printArtistProfile(artistProfile) {
 
 function printReleaseResult(result, artistProfile, options = {}) {
   const isDeveloperMode = options.developerMode === true;
+  const audienceProfile = getAudienceProfile(result.coreFansAfter, result.casualFansAfter);
 
   console.log("\nRelease Result");
   console.log(`Genre: ${result.song.genreName}`);
@@ -644,9 +847,15 @@ function printReleaseResult(result, artistProfile, options = {}) {
   console.log(`Expectation result: ${result.expectation.outcome}`);
   console.log(`Spectrum distance: ${result.expectation.spectrumDistance}`);
   console.log(`Fan change: ${formatSigned(result.fanChange)}`);
+  console.log(`Base fan change: ${formatSigned(result.baseFanChange)}`);
   console.log(`Fan change band: ${result.fanChangeBand}`);
   console.log(`Fan reaction: ${result.fanReaction}`);
   console.log(`Total fans: ${result.fansAfter}`);
+  console.log(
+    `Audience split: core ${result.coreFansBefore} ${formatSigned(result.coreFanChange)} -> ${result.coreFansAfter} | casual ${result.casualFansBefore} ${formatSigned(result.casualFanChange)} -> ${result.casualFansAfter}`,
+  );
+  console.log(`Audience shift: ${getAudienceShiftText(result.coreFanChange, result.casualFanChange)}`);
+  console.log(`Audience note: ${audienceProfile.label} (${formatPercent(audienceProfile.coreRatio)} core)`);
   console.log(`Updated genre identity: ${printWeights(result.updatedWeights)}`);
   console.log(`Updated artist spectrum: ${formatSigned(result.updatedSpectrum)}`);
   console.log(renderSpectrumBar(result.updatedSpectrum));
@@ -654,12 +863,22 @@ function printReleaseResult(result, artistProfile, options = {}) {
   console.log(`Current identity read: ${getArtistIdentityDescriptor(result.dominantGenreAfter, result.updatedSpectrum)}`);
 
   if (isDeveloperMode) {
+    console.log(`Audience type: ${audienceProfile.label}`);
+    console.log(`Core ratio: ${formatPercent(audienceProfile.coreRatio)}`);
     console.log(`Genre matched dominant genre: ${result.expectation.sameGenre ? "yes" : "no"}`);
     console.log(`Middle flexibility active: ${result.expectation.isFlexibleMiddle ? "yes" : "no"}`);
     console.log(`Internal expectation subtype: ${result.expectation.subtype}`);
     console.log(`Base expectation tier: ${result.expectation.baseOutcome}`);
     console.log(`Public expectation tier: ${result.expectation.outcome}`);
     console.log(`Subtype adjustment: ${formatSigned(result.subtypeAdjustment)}`);
+    console.log(`Core fans before release: ${result.coreFansBefore}`);
+    console.log(`Casual fans before release: ${result.casualFansBefore}`);
+    console.log(`Base total fan change: ${formatSigned(result.baseFanChange)}`);
+    console.log(`Core fan change: ${formatSigned(result.coreFanChange)}`);
+    console.log(`Casual fan change: ${formatSigned(result.casualFanChange)}`);
+    console.log(`Total final fan change: ${formatSigned(result.fanChange)}`);
+    console.log(`Core fans after release: ${result.coreFansAfter}`);
+    console.log(`Casual fans after release: ${result.casualFansAfter}`);
   }
 
   printReleaseHistory(artistProfile.releaseHistory);
