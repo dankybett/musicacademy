@@ -76,11 +76,15 @@ const MOMENTUM_MIN = -2;
 const MOMENTUM_MAX = 2;
 const ENABLE_FATIGUE = true;
 const FATIGUE_WINDOW = 3;
+const ENABLE_DICE_LAYER = true;
+const ENABLE_DICE_PATTERNS = true;
 const ENABLE_BREAKTHROUGHS = true;
 const OVERPLAYED_BREAKTHROUGH_THRESHOLD = 15;
 const OVERPLAYED_MOMENTUM_BREAKTHROUGH_THRESHOLD = 14;
 const BREAKTHROUGH_THRESHOLD = 5;
 const BREAKTHROUGH_CORE_RATIO = 0.2;
+const QUALITY_DIE_SIDES = 20;
+const QUALITY_CATEGORIES = ["Singing", "Lyrics", "Performance"];
 
 const AUDIENCE_SPLIT_RULES = {
   "strong match": {
@@ -297,15 +301,148 @@ function rollDie(sides) {
   return Math.floor(Math.random() * sides) + 1;
 }
 
-function rollQuality() {
-  const rolls = [rollDie(20), rollDie(20), rollDie(20)];
-  const total = rolls.reduce((sum, value) => sum + value, 0);
-  const band = QUALITY_BANDS.find((entry) => total >= entry.min && total <= entry.max);
+function getEffectiveDieValue(rawRoll, sides) {
+  return sides - rawRoll + 1;
+}
+
+function rollQualityDie(sides = QUALITY_DIE_SIDES) {
+  const raw = rollDie(sides);
 
   return {
-    rolls,
+    sides,
+    raw,
+    value: getEffectiveDieValue(raw, sides),
+  };
+}
+
+function getQualityPattern(values) {
+  if (!ENABLE_DICE_PATTERNS) {
+    return { label: "none", bonus: 0 };
+  }
+
+  const sorted = [...values].sort((left, right) => left - right);
+  const uniqueCount = new Set(values).size;
+
+  if (uniqueCount === 1) {
+    return { label: "Triple", bonus: 5 };
+  }
+
+  if (sorted[1] === sorted[0] + 1 && sorted[2] === sorted[1] + 1) {
+    return { label: "Sequence", bonus: 3 };
+  }
+
+  if (uniqueCount === 2) {
+    return { label: "Pair", bonus: 2 };
+  }
+
+  return { label: "none", bonus: 0 };
+}
+
+function getAutoRerollChoice(categoryResults, rerollDie) {
+  const lowestCategory = [...categoryResults].sort((left, right) => left.value - right.value)[0];
+
+  if (rerollDie.value > lowestCategory.value) {
+    return {
+      action: "replace",
+      categoryName: lowestCategory.name,
+      reason: "auto-upgrade-lowest",
+    };
+  }
+
+  return {
+    action: "keep",
+    categoryName: null,
+    reason: "auto-keep",
+  };
+}
+
+async function promptRerollChoice(rl, categoryResults, rerollDie) {
+  console.log("\nQuality Rolls");
+  categoryResults.forEach((entry) => {
+    console.log(`${entry.name}: raw ${entry.raw} on d${entry.sides} -> effective ${entry.value}`);
+  });
+  console.log("\nReroll Die");
+  console.log(`Reroll raw: ${rerollDie.raw} on d${rerollDie.sides} -> effective ${rerollDie.value}`);
+  console.log("1. Replace Singing");
+  console.log("2. Replace Lyrics");
+  console.log("3. Replace Performance");
+  console.log("4. Keep current results");
+
+  while (true) {
+    const answer = await askQuestion(rl, "Choose a reroll option: ");
+    const trimmed = answer.trim();
+
+    if (trimmed === "1" || trimmed === "2" || trimmed === "3") {
+      return {
+        action: "replace",
+        categoryName: categoryResults[Number.parseInt(trimmed, 10) - 1].name,
+        reason: "player-choice",
+      };
+    }
+
+    if (trimmed === "4") {
+      return {
+        action: "keep",
+        categoryName: null,
+        reason: "player-choice",
+      };
+    }
+
+    console.log("Please enter 1, 2, 3, or 4.");
+  }
+}
+
+async function resolveQuality(rl, options = {}) {
+  if (!ENABLE_DICE_LAYER) {
+    const rolls = [rollDie(20), rollDie(20), rollDie(20)];
+    const total = rolls.reduce((sum, value) => sum + value, 0);
+    const band = QUALITY_BANDS.find((entry) => total >= entry.min && total <= entry.max) || QUALITY_BANDS[QUALITY_BANDS.length - 1];
+
+    return {
+      rolls,
+      total,
+      band,
+      categoryResults: [],
+      reroll: null,
+      pattern: { label: "none", bonus: 0 },
+    };
+  }
+
+  const interactive = options.interactive === true;
+  const categoryResults = QUALITY_CATEGORIES.map((name) => ({
+    name,
+    ...rollQualityDie(),
+    replaced: false,
+    originalRaw: null,
+    originalValue: null,
+  }));
+  const rerollDie = rollQualityDie();
+  const rerollChoice = interactive ? await promptRerollChoice(rl, categoryResults, rerollDie) : getAutoRerollChoice(categoryResults, rerollDie);
+
+  if (rerollChoice.action === "replace") {
+    const target = categoryResults.find((entry) => entry.name === rerollChoice.categoryName);
+    target.replaced = true;
+    target.originalRaw = target.raw;
+    target.originalValue = target.value;
+    target.raw = rerollDie.raw;
+    target.value = rerollDie.value;
+  }
+
+  const finalValues = categoryResults.map((entry) => entry.value);
+  const pattern = getQualityPattern(finalValues);
+  const total = finalValues.reduce((sum, value) => sum + value, 0) + pattern.bonus;
+  const band = QUALITY_BANDS.find((entry) => total >= entry.min && total <= entry.max) || QUALITY_BANDS[QUALITY_BANDS.length - 1];
+
+  return {
+    rolls: categoryResults.map((entry) => entry.value),
     total,
     band,
+    categoryResults,
+    reroll: {
+      die: rerollDie,
+      choice: rerollChoice,
+    },
+    pattern,
   };
 }
 
@@ -1095,10 +1232,10 @@ function buildFanReaction(expectation, fanChange, audienceChange) {
   return reaction;
 }
 
-function simulateRelease(artistProfile, genreName, themeName) {
+async function simulateRelease(artistProfile, genreName, themeName, options = {}) {
   const song = calculateSongIdentity(genreName, themeName);
   const descriptor = buildSongDescriptor(song);
-  const quality = rollQuality();
+  const quality = await resolveQuality(options.rl, { interactive: options.interactive === true });
   const dominantGenreBefore = getDominantGenre(artistProfile.genreWeights);
   const dominantGenreWeightBefore = artistProfile.genreWeights[dominantGenreBefore];
   const spectrumBefore = artistProfile.spectrum;
@@ -1311,7 +1448,18 @@ function printReleaseResult(result, artistProfile, options = {}) {
   console.log(renderSpectrumBar(result.song.finalScore));
   console.log(`Identity read: ${result.descriptor.identityRead}`);
   console.log(`Tag flavor: ${result.descriptor.tagFlavor}`);
-  console.log(`Dice rolls: ${result.quality.rolls.join(", ")}`);
+  result.quality.categoryResults.forEach((entry) => {
+    const replacementNote = entry.replaced ? ` (replaced ${entry.originalRaw} -> ${entry.raw})` : "";
+    console.log(`${entry.name}: raw ${entry.raw} on d${entry.sides} -> ${entry.value}${replacementNote}`);
+  });
+  if (result.quality.reroll) {
+    const rerollChoice =
+      result.quality.reroll.choice.action === "replace"
+        ? `replace ${result.quality.reroll.choice.categoryName}`
+        : "keep current results";
+    console.log(`Reroll: raw ${result.quality.reroll.die.raw} on d${result.quality.reroll.die.sides} -> ${result.quality.reroll.die.value} (${rerollChoice})`);
+  }
+  console.log(`Pattern: ${result.quality.pattern.label} (${formatSigned(result.quality.pattern.bonus)})`);
   console.log(`Quality total: ${result.quality.total}`);
   console.log(`Quality band: ${result.quality.band.label}`);
   console.log(`Artist dominant genre before release: ${result.dominantGenreBefore}`);
@@ -1360,6 +1508,18 @@ function printReleaseResult(result, artistProfile, options = {}) {
     console.log(`Genre friction applied: ${result.offGenreFrictionApplied ? "yes" : "no"}`);
     console.log(`Off-genre adjustment: ${formatSigned(result.offGenreAdjustment)}`);
     console.log(`Recent release pattern checked: ${result.fatigueRecentPattern.length > 0 ? result.fatigueRecentPattern.join(" | ") : "none"}`);
+    console.log(
+      `Quality raw rolls: ${result.quality.categoryResults.map((entry) => `${entry.name} ${entry.replaced && entry.originalRaw !== null ? `${entry.originalRaw}->${entry.raw}` : entry.raw}`).join(" | ")}`,
+    );
+    console.log(
+      `Quality effective values: ${result.quality.categoryResults.map((entry) => `${entry.name} ${entry.replaced && entry.originalValue !== null ? `${entry.originalValue}->${entry.value}` : entry.value}`).join(" | ")}`,
+    );
+    console.log(
+      `Reroll resolution: ${result.quality.reroll.choice.action === "replace" ? `${result.quality.reroll.choice.categoryName} replaced via ${result.quality.reroll.choice.reason}` : `kept via ${result.quality.reroll.choice.reason}`}`,
+    );
+    console.log(`Quality pattern: ${result.quality.pattern.label}`);
+    console.log(`Pattern bonus: ${formatSigned(result.quality.pattern.bonus)}`);
+    console.log(`Final quality total before banding: ${result.quality.total}`);
     console.log(`Fatigue state: ${result.fatigueLabel} (${result.fatigueScore})`);
     console.log(`Exact repetition detected: ${result.fatigueExactRepetition ? "yes" : "no"} (${result.fatigueExactMatches})`);
     console.log(`Style repetition detected: ${result.fatigueStyleRepetition ? "yes" : "no"} (${result.fatigueStyleMatches})`);
@@ -1554,14 +1714,14 @@ async function runCareerLoop(rl, artistKey) {
     printArtistProfile(artistProfile);
     const genreName = await promptForChoice(rl, "Genres", genreNames, GENRES, "preference", "genre");
     const themeName = await promptForChoice(rl, "Themes", themeNames, THEMES, "type", "theme");
-    const result = simulateRelease(artistProfile, genreName, themeName);
+    const result = await simulateRelease(artistProfile, genreName, themeName, { rl, interactive: true });
 
     printReleaseResult(result, artistProfile);
     keepReleasing = await promptReleaseAgain(rl);
   }
 }
 
-function printDeveloperMode(artistKey) {
+async function printDeveloperMode(artistKey) {
   const artistProfile = createArtistProfile(artistKey);
 
   console.log(`\nDeveloper Mode: ${artistProfile.artistLabel}`);
@@ -1569,7 +1729,7 @@ function printDeveloperMode(artistKey) {
 
   for (const genreName of Object.keys(GENRES)) {
     for (const themeName of Object.keys(THEMES)) {
-      const result = simulateRelease(artistProfile, genreName, themeName);
+      const result = await simulateRelease(artistProfile, genreName, themeName);
       printReleaseResult(result, artistProfile, { developerMode: true });
     }
   }
@@ -1580,13 +1740,13 @@ async function main() {
 
   if (cliArgs.mode === "dev") {
     console.log("Music Career Identity Prototype");
-    printDeveloperMode(cliArgs.artistKey);
+    await printDeveloperMode(cliArgs.artistKey);
     return;
   }
 
   if (cliArgs.mode === "single") {
     const artistProfile = createArtistProfile(cliArgs.artistKey);
-    const result = simulateRelease(artistProfile, cliArgs.genreName, cliArgs.themeName);
+    const result = await simulateRelease(artistProfile, cliArgs.genreName, cliArgs.themeName);
 
     console.log("Music Career Identity Prototype");
     printArtistProfile(createArtistProfile(cliArgs.artistKey));
@@ -1615,7 +1775,7 @@ async function main() {
       const artistKey = await promptForArtistType(rl);
 
       if (mode === "dev") {
-        printDeveloperMode(artistKey);
+        await printDeveloperMode(artistKey);
       } else {
         await runCareerLoop(rl, artistKey);
       }
