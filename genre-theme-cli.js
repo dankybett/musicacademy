@@ -76,6 +76,8 @@ const MOMENTUM_MIN = -2;
 const MOMENTUM_MAX = 2;
 const ENABLE_FATIGUE = true;
 const FATIGUE_WINDOW = 3;
+const OVERPLAYED_BREAKTHROUGH_THRESHOLD = 15;
+const OVERPLAYED_MOMENTUM_BREAKTHROUGH_THRESHOLD = 14;
 
 const AUDIENCE_SPLIT_RULES = {
   "strong match": {
@@ -528,13 +530,17 @@ function getMomentumLabel(momentum) {
   return "stable";
 }
 
-function getMomentumAdjustment(momentum, baseFanChangeBeforeMomentum) {
+function getMomentumAdjustment(momentum, baseFanChangeBeforeMomentum, fatigueScore = 0) {
   if (!ENABLE_MOMENTUM || momentum === 0) {
     return 0;
   }
 
   if (baseFanChangeBeforeMomentum >= 4) {
     if (momentum >= 2) {
+      if (ENABLE_FATIGUE && fatigueScore >= 2) {
+        return 1;
+      }
+
       return 2;
     }
 
@@ -632,7 +638,15 @@ function getFatigueAdjustment(fatigueScore, baseFanChangeBeforeFatigue) {
     return 0;
   }
 
-  return -Math.min(fatigueScore, 2);
+  if (fatigueScore === 1) {
+    return -1;
+  }
+
+  if (baseFanChangeBeforeFatigue >= OVERPLAYED_BREAKTHROUGH_THRESHOLD) {
+    return -2;
+  }
+
+  return -3;
 }
 
 function getFatigueCoreBias(fatigueScore, fanChange) {
@@ -640,17 +654,25 @@ function getFatigueCoreBias(fatigueScore, fanChange) {
     return 0;
   }
 
-  return fatigueScore === 1 ? 0.06 : 0.12;
+  return fatigueScore === 1 ? 0.06 : 0.18;
 }
 
-function getMomentumChange(fanChangeBand, momentumBefore, fatigueScore) {
+function getMomentumChange(fanChangeBand, momentumBefore, fatigueScore, totalFanChange = 0) {
   if (!ENABLE_MOMENTUM) {
     return 0;
   }
 
   if (fanChangeBand === "very positive") {
     if (ENABLE_FATIGUE && fatigueScore >= 2) {
-      return 0;
+      if (totalFanChange >= OVERPLAYED_MOMENTUM_BREAKTHROUGH_THRESHOLD) {
+        return momentumBefore >= 2 ? 0 : 1;
+      }
+
+      if (momentumBefore >= 2) {
+        return -1;
+      }
+
+      return momentumBefore === 0 ? 1 : 0;
     }
 
     return momentumBefore < MOMENTUM_MAX ? 1 : 0;
@@ -659,6 +681,10 @@ function getMomentumChange(fanChangeBand, momentumBefore, fatigueScore) {
   if (fanChangeBand === "positive") {
     if (momentumBefore < 0) {
       return 1;
+    }
+
+    if (ENABLE_FATIGUE && fatigueScore >= 2) {
+      return momentumBefore >= 2 ? -1 : 0;
     }
 
     if (ENABLE_FATIGUE && fatigueScore >= 1) {
@@ -1003,7 +1029,7 @@ function simulateRelease(artistProfile, genreName, themeName) {
   const fatigueAdjustment = getFatigueAdjustment(fatigue.fatigueScore, baseFanChangeBeforeFatigue);
   const fatigueCoreBias = getFatigueCoreBias(fatigue.fatigueScore, baseFanChangeBeforeFatigue + fatigueAdjustment);
   const baseFanChangeBeforeMomentum = baseFanChangeBeforeFatigue + fatigueAdjustment;
-  const momentumAdjustment = getMomentumAdjustment(momentumBefore, baseFanChangeBeforeMomentum);
+  const momentumAdjustment = getMomentumAdjustment(momentumBefore, baseFanChangeBeforeMomentum, fatigue.fatigueScore);
   const baseFanChange = baseFanChangeBeforeMomentum + momentumAdjustment;
   const audienceChange = applyAudienceSegmentation(
     artistProfile,
@@ -1018,8 +1044,13 @@ function simulateRelease(artistProfile, genreName, themeName) {
   const updatedWeights = updateGenreWeights(artistProfile.genreWeights, genreName);
   const updatedSpectrum = updateArtistSpectrum(spectrumBefore, song.finalScore);
   const dominantGenreAfter = getDominantGenre(updatedWeights);
-  const rawMomentumChange = getMomentumChange(fanChangeBand, momentumBefore, 0);
-  const momentumChange = getMomentumChange(fanChangeBand, momentumBefore, fatigue.fatigueScore);
+  const rawMomentumChange = getMomentumChange(fanChangeBand, momentumBefore, 0, audienceChange.totalFanChange);
+  const momentumChange = getMomentumChange(
+    fanChangeBand,
+    momentumBefore,
+    fatigue.fatigueScore,
+    audienceChange.totalFanChange,
+  );
   const momentumAfter = clamp(momentumBefore + momentumChange, MOMENTUM_MIN, MOMENTUM_MAX);
   const momentumSuppressedByFatigue = momentumChange < rawMomentumChange;
 
@@ -1188,7 +1219,9 @@ function printReleaseResult(result, artistProfile, options = {}) {
   console.log(`Spectrum distance: ${result.expectation.spectrumDistance}`);
   console.log(`Fan change: ${formatSigned(result.fanChange)}`);
   console.log(`Base fan change: ${formatSigned(result.baseFanChangeBeforeFatigue)}`);
-  console.log(`Freshness: ${result.fatigueLabel} (${formatSigned(result.fatigueAdjustment)})`);
+  console.log(
+    `Freshness: ${result.fatigueLabel} (${formatSigned(result.fatigueAdjustment)}${result.fatigueCoreBias > 0 ? `, +${Math.round(result.fatigueCoreBias * 100)}% core` : ""})`,
+  );
   console.log(`Momentum: ${formatSigned(result.momentumBefore)} ${formatSigned(result.momentumAdjustment)} -> ${formatSigned(result.momentumAfter)} (${getMomentumLabel(result.momentumAfter)})`);
   console.log(`Fan change band: ${result.fanChangeBand}`);
   console.log(`Fan reaction: ${result.fanReaction}`);
