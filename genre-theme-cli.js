@@ -85,6 +85,7 @@ const BREAKTHROUGH_THRESHOLD = 5;
 const BREAKTHROUGH_CORE_RATIO = 0.2;
 const QUALITY_DIE_SIDES = 20;
 const QUALITY_CATEGORIES = ["Singing", "Lyrics", "Performance"];
+const QUALITY_ASSIGNMENT_SLOTS = ["Singing", "Lyrics", "Performance", "Spare"];
 
 const AUDIENCE_SPLIT_RULES = {
   "strong match": {
@@ -315,6 +316,60 @@ function rollQualityDie(sides = QUALITY_DIE_SIDES) {
   };
 }
 
+function createQualityDicePool() {
+  return [
+    { id: 1, label: "Die 1", sides: QUALITY_DIE_SIDES, discardEffect: null },
+    { id: 2, label: "Die 2", sides: QUALITY_DIE_SIDES, discardEffect: null },
+    { id: 3, label: "Die 3", sides: QUALITY_DIE_SIDES, discardEffect: null },
+    { id: 4, label: "Nudge Die", sides: QUALITY_DIE_SIDES, discardEffect: "nudge" },
+  ];
+}
+
+function formatQualityDie(die) {
+  return `${die.label} (d${die.sides}${die.discardEffect ? `, discard: ${die.discardEffect}` : ""})`;
+}
+
+function getAutoDiceAssignment(dicePool) {
+  return QUALITY_ASSIGNMENT_SLOTS.map((slotName, index) => ({
+    slotName,
+    die: dicePool[index],
+    reason: "auto-sequential",
+  }));
+}
+
+async function promptDiceAssignment(rl, dicePool) {
+  const availableDice = [...dicePool];
+  const assignments = [];
+
+  console.log("\nDice Pool Assignment");
+
+  for (const slotName of QUALITY_ASSIGNMENT_SLOTS) {
+    while (true) {
+      console.log(`\nAvailable dice for ${slotName}:`);
+      availableDice.forEach((die, index) => {
+        console.log(`${index + 1}. ${formatQualityDie(die)}`);
+      });
+
+      const answer = await askQuestion(rl, `Assign a die to ${slotName}: `);
+      const choiceNumber = Number.parseInt(answer.trim(), 10);
+
+      if (Number.isInteger(choiceNumber) && choiceNumber >= 1 && choiceNumber <= availableDice.length) {
+        const [selectedDie] = availableDice.splice(choiceNumber - 1, 1);
+        assignments.push({
+          slotName,
+          die: selectedDie,
+          reason: "player-choice",
+        });
+        break;
+      }
+
+      console.log(`Please enter a number from 1 to ${availableDice.length}.`);
+    }
+  }
+
+  return assignments;
+}
+
 function getQualityPattern(values) {
   if (!ENABLE_DICE_PATTERNS) {
     return { label: "none", bonus: 0 };
@@ -343,30 +398,96 @@ function getAutoRerollChoice(categoryResults, rerollDie) {
 
   if (rerollDie.value > lowestCategory.value) {
     return {
-      action: "replace",
+      action: "reroll",
       categoryName: lowestCategory.name,
       reason: "auto-upgrade-lowest",
     };
   }
 
   return {
-    action: "keep",
+    action: "discard",
     categoryName: null,
     reason: "auto-keep",
   };
 }
 
+function getAutoDiscardEffect(categoryResults, spareDie) {
+  if (spareDie.assignedDie.discardEffect !== "nudge") {
+    return {
+      effect: "none",
+      categoryName: null,
+      delta: 0,
+      reason: "no-discard-effect",
+    };
+  }
+
+  const target = [...categoryResults].sort((left, right) => left.value - right.value)[0];
+
+  return {
+    effect: "nudge",
+    categoryName: target.name,
+    delta: 1,
+    reason: "auto-buff-lowest",
+  };
+}
+
+async function promptDiscardEffect(rl, categoryResults, spareDie) {
+  if (spareDie.assignedDie.discardEffect !== "nudge") {
+    return {
+      effect: "none",
+      categoryName: null,
+      delta: 0,
+      reason: "no-discard-effect",
+    };
+  }
+
+  console.log("\nDiscard Effect");
+  console.log(`${spareDie.assignedDie.label} activates nudge: choose a slot and apply +1 or -1.`);
+  categoryResults.forEach((entry, index) => {
+    console.log(`${index + 1}. ${entry.name} (${entry.value})`);
+  });
+
+  while (true) {
+    const slotAnswer = await askQuestion(rl, "Choose a slot to nudge: ");
+    const slotNumber = Number.parseInt(slotAnswer.trim(), 10);
+
+    if (Number.isInteger(slotNumber) && slotNumber >= 1 && slotNumber <= categoryResults.length) {
+      const deltaAnswer = await askQuestion(rl, "Apply +1 or -1? ");
+      const trimmedDelta = deltaAnswer.trim();
+
+      if (trimmedDelta === "+1" || trimmedDelta === "1") {
+        return {
+          effect: "nudge",
+          categoryName: categoryResults[slotNumber - 1].name,
+          delta: 1,
+          reason: "player-choice",
+        };
+      }
+
+      if (trimmedDelta === "-1") {
+        return {
+          effect: "nudge",
+          categoryName: categoryResults[slotNumber - 1].name,
+          delta: -1,
+          reason: "player-choice",
+        };
+      }
+    }
+
+    console.log("Please choose a slot number, then +1 or -1.");
+  }
+}
+
 async function promptRerollChoice(rl, categoryResults, rerollDie) {
   console.log("\nQuality Rolls");
   categoryResults.forEach((entry) => {
-    console.log(`${entry.name}: raw ${entry.raw} on d${entry.sides} -> effective ${entry.value}`);
+    console.log(`${entry.name}: ${entry.assignedDie.label} raw ${entry.raw} on d${entry.sides} -> effective ${entry.value}`);
   });
-  console.log("\nReroll Die");
-  console.log(`Reroll raw: ${rerollDie.raw} on d${rerollDie.sides} -> effective ${rerollDie.value}`);
+  console.log(`\nSpare Die: ${rerollDie.assignedDie.label} is available as a hidden reroll or discard.`);
   console.log("1. Replace Singing");
   console.log("2. Replace Lyrics");
   console.log("3. Replace Performance");
-  console.log("4. Keep current results");
+  console.log("4. Discard spare die");
 
   while (true) {
     const answer = await askQuestion(rl, "Choose a reroll option: ");
@@ -374,7 +495,7 @@ async function promptRerollChoice(rl, categoryResults, rerollDie) {
 
     if (trimmed === "1" || trimmed === "2" || trimmed === "3") {
       return {
-        action: "replace",
+        action: "reroll",
         categoryName: categoryResults[Number.parseInt(trimmed, 10) - 1].name,
         reason: "player-choice",
       };
@@ -382,7 +503,7 @@ async function promptRerollChoice(rl, categoryResults, rerollDie) {
 
     if (trimmed === "4") {
       return {
-        action: "keep",
+        action: "discard",
         categoryName: null,
         reason: "player-choice",
       };
@@ -409,23 +530,55 @@ async function resolveQuality(rl, options = {}) {
   }
 
   const interactive = options.interactive === true;
-  const categoryResults = QUALITY_CATEGORIES.map((name) => ({
-    name,
-    ...rollQualityDie(),
-    replaced: false,
-    originalRaw: null,
-    originalValue: null,
-  }));
-  const rerollDie = rollQualityDie();
+  const dicePool = createQualityDicePool();
+  const diceAssignments = interactive ? await promptDiceAssignment(rl, dicePool) : getAutoDiceAssignment(dicePool);
+  const categoryResults = QUALITY_CATEGORIES.map((name) => {
+    const assignedDie = diceAssignments.find((entry) => entry.slotName === name).die;
+
+    return {
+      name,
+      assignedDie,
+      ...rollQualityDie(assignedDie.sides),
+      replaced: false,
+      originalRaw: null,
+      originalValue: null,
+      nudged: false,
+      nudgeDelta: 0,
+    };
+  });
+  const spareDieAssignment = diceAssignments.find((entry) => entry.slotName === "Spare");
+  const rerollDie = {
+    assignedDie: spareDieAssignment.die,
+    ...rollQualityDie(spareDieAssignment.die.sides),
+  };
   const rerollChoice = interactive ? await promptRerollChoice(rl, categoryResults, rerollDie) : getAutoRerollChoice(categoryResults, rerollDie);
 
-  if (rerollChoice.action === "replace") {
+  if (rerollChoice.action === "reroll") {
     const target = categoryResults.find((entry) => entry.name === rerollChoice.categoryName);
     target.replaced = true;
     target.originalRaw = target.raw;
     target.originalValue = target.value;
     target.raw = rerollDie.raw;
     target.value = rerollDie.value;
+  }
+
+  const discardEffect =
+    rerollChoice.action === "discard"
+      ? interactive
+        ? await promptDiscardEffect(rl, categoryResults, rerollDie)
+        : getAutoDiscardEffect(categoryResults, rerollDie)
+      : {
+          effect: "none",
+          categoryName: null,
+          delta: 0,
+          reason: "not-discarded",
+        };
+
+  if (discardEffect.effect === "nudge") {
+    const target = categoryResults.find((entry) => entry.name === discardEffect.categoryName);
+    target.nudged = true;
+    target.nudgeDelta = discardEffect.delta;
+    target.value = Math.max(1, target.value + discardEffect.delta);
   }
 
   const finalValues = categoryResults.map((entry) => entry.value);
@@ -437,11 +590,13 @@ async function resolveQuality(rl, options = {}) {
     rolls: categoryResults.map((entry) => entry.value),
     total,
     band,
+    diceAssignments,
     categoryResults,
     reroll: {
       die: rerollDie,
       choice: rerollChoice,
     },
+    discardEffect,
     pattern,
   };
 }
@@ -1448,16 +1603,23 @@ function printReleaseResult(result, artistProfile, options = {}) {
   console.log(renderSpectrumBar(result.song.finalScore));
   console.log(`Identity read: ${result.descriptor.identityRead}`);
   console.log(`Tag flavor: ${result.descriptor.tagFlavor}`);
+  console.log(`Dice assignment: ${result.quality.diceAssignments.map((entry) => `${entry.slotName} ${entry.die.label} (d${entry.die.sides})`).join(" | ")}`);
   result.quality.categoryResults.forEach((entry) => {
-    const replacementNote = entry.replaced ? ` (replaced ${entry.originalRaw} -> ${entry.raw})` : "";
-    console.log(`${entry.name}: raw ${entry.raw} on d${entry.sides} -> ${entry.value}${replacementNote}`);
+    const replacementNote = entry.replaced ? ` (rerolled ${entry.originalRaw} -> ${entry.raw})` : "";
+    const nudgeNote = entry.nudged ? ` (nudged ${formatSigned(entry.nudgeDelta)})` : "";
+    console.log(`${entry.name}: ${entry.assignedDie.label} raw ${entry.raw} on d${entry.sides} -> ${entry.value}${replacementNote}${nudgeNote}`);
   });
   if (result.quality.reroll) {
-    const rerollChoice =
-      result.quality.reroll.choice.action === "replace"
-        ? `replace ${result.quality.reroll.choice.categoryName}`
-        : "keep current results";
-    console.log(`Reroll: raw ${result.quality.reroll.die.raw} on d${result.quality.reroll.die.sides} -> ${result.quality.reroll.die.value} (${rerollChoice})`);
+    if (result.quality.reroll.choice.action === "reroll") {
+      console.log(
+        `Reroll: ${result.quality.reroll.die.assignedDie.label} raw ${result.quality.reroll.die.raw} on d${result.quality.reroll.die.sides} -> ${result.quality.reroll.die.value} (reroll ${result.quality.reroll.choice.categoryName})`,
+      );
+    } else {
+      console.log(`Reroll: ${result.quality.reroll.die.assignedDie.label} discarded`);
+    }
+  }
+  if (result.quality.discardEffect.effect === "nudge") {
+    console.log(`Discard effect: nudge ${result.quality.discardEffect.categoryName} ${formatSigned(result.quality.discardEffect.delta)}`);
   }
   console.log(`Pattern: ${result.quality.pattern.label} (${formatSigned(result.quality.pattern.bonus)})`);
   console.log(`Quality total: ${result.quality.total}`);
@@ -1508,14 +1670,18 @@ function printReleaseResult(result, artistProfile, options = {}) {
     console.log(`Genre friction applied: ${result.offGenreFrictionApplied ? "yes" : "no"}`);
     console.log(`Off-genre adjustment: ${formatSigned(result.offGenreAdjustment)}`);
     console.log(`Recent release pattern checked: ${result.fatigueRecentPattern.length > 0 ? result.fatigueRecentPattern.join(" | ") : "none"}`);
+    console.log(`Dice assignment: ${result.quality.diceAssignments.map((entry) => `${entry.slotName} ${entry.die.label} (d${entry.die.sides}, ${entry.reason})`).join(" | ")}`);
     console.log(
       `Quality raw rolls: ${result.quality.categoryResults.map((entry) => `${entry.name} ${entry.replaced && entry.originalRaw !== null ? `${entry.originalRaw}->${entry.raw}` : entry.raw}`).join(" | ")}`,
     );
     console.log(
-      `Quality effective values: ${result.quality.categoryResults.map((entry) => `${entry.name} ${entry.replaced && entry.originalValue !== null ? `${entry.originalValue}->${entry.value}` : entry.value}`).join(" | ")}`,
+      `Quality effective values: ${result.quality.categoryResults.map((entry) => `${entry.name} ${entry.replaced && entry.originalValue !== null ? `${entry.originalValue}->${entry.value}` : entry.nudged ? `${entry.value - entry.nudgeDelta}->${entry.value}` : entry.value}`).join(" | ")}`,
     );
     console.log(
-      `Reroll resolution: ${result.quality.reroll.choice.action === "replace" ? `${result.quality.reroll.choice.categoryName} replaced via ${result.quality.reroll.choice.reason}` : `kept via ${result.quality.reroll.choice.reason}`}`,
+      `Reroll resolution: ${result.quality.reroll.choice.action === "reroll" ? `${result.quality.reroll.choice.categoryName} rerolled via ${result.quality.reroll.choice.reason}` : `discarded via ${result.quality.reroll.choice.reason}`}`,
+    );
+    console.log(
+      `Discard resolution: ${result.quality.discardEffect.effect === "nudge" ? `${result.quality.discardEffect.categoryName} ${formatSigned(result.quality.discardEffect.delta)} via ${result.quality.discardEffect.reason}` : result.quality.discardEffect.reason}`,
     );
     console.log(`Quality pattern: ${result.quality.pattern.label}`);
     console.log(`Pattern bonus: ${formatSigned(result.quality.pattern.bonus)}`);
