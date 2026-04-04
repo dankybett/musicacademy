@@ -76,8 +76,11 @@ const MOMENTUM_MIN = -2;
 const MOMENTUM_MAX = 2;
 const ENABLE_FATIGUE = true;
 const FATIGUE_WINDOW = 3;
+const ENABLE_BREAKTHROUGHS = true;
 const OVERPLAYED_BREAKTHROUGH_THRESHOLD = 15;
 const OVERPLAYED_MOMENTUM_BREAKTHROUGH_THRESHOLD = 14;
+const BREAKTHROUGH_THRESHOLD = 5;
+const BREAKTHROUGH_CORE_RATIO = 0.2;
 
 const AUDIENCE_SPLIT_RULES = {
   "strong match": {
@@ -810,6 +813,88 @@ function applyAudienceSegmentation(artistProfile, expectation, fanChange, domina
   };
 }
 
+function getBreakthroughOutcome(quality, momentumBefore, fatigue, expectation) {
+  if (!ENABLE_BREAKTHROUGHS) {
+    return { score: 0, triggered: false, blocked: true, blockedReason: "disabled" };
+  }
+
+  if (expectation.outcome === "major deviation") {
+    return { score: 0, triggered: false, blocked: true, blockedReason: "major deviation" };
+  }
+
+  let score = 0;
+
+  if (quality.band.label === "Strong") {
+    score += 2;
+  } else if (quality.band.label === "Great") {
+    score += 3;
+  }
+
+  if (momentumBefore >= 2) {
+    score += 2;
+  } else if (momentumBefore >= 1) {
+    score += 1;
+  } else if (momentumBefore < 0) {
+    score -= 2;
+  }
+
+  if (fatigue.fatigueScore === 0) {
+    score += 2;
+  } else if (fatigue.fatigueScore >= 2) {
+    score -= 4;
+  }
+
+  if (expectation.outcome === "mild deviation") {
+    score += 1;
+  }
+
+  if (fatigue.exactRepetition) {
+    score -= 1;
+  }
+
+  if (fatigue.styleRepetition) {
+    score -= 1;
+  }
+
+  return {
+    score,
+    triggered: score >= BREAKTHROUGH_THRESHOLD,
+    blocked: false,
+    blockedReason: null,
+  };
+}
+
+function getBreakthroughFanBonus(quality, expectation) {
+  let bonus = quality.band.label === "Great" ? 5 : 4;
+
+  if (expectation.outcome === "mild deviation") {
+    bonus += 1;
+  }
+
+  return bonus;
+}
+
+function applyBreakthroughBonus(audienceChange, bonus) {
+  if (bonus <= 0) {
+    return audienceChange;
+  }
+
+  const split = splitSignedTotal(bonus, BREAKTHROUGH_CORE_RATIO);
+  const coreFansAfter = audienceChange.coreFansAfter + split.primary;
+  const casualFansAfter = audienceChange.casualFansAfter + split.secondary;
+  const totalFansAfter = coreFansAfter + casualFansAfter;
+
+  return {
+    ...audienceChange,
+    coreFanChange: audienceChange.coreFanChange + split.primary,
+    casualFanChange: audienceChange.casualFanChange + split.secondary,
+    coreFansAfter,
+    casualFansAfter,
+    totalFansAfter,
+    totalFanChange: totalFansAfter - (audienceChange.coreFansBefore + audienceChange.casualFansBefore),
+  };
+}
+
 function getAudienceProfile(coreFans, casualFans) {
   const totalFans = coreFans + casualFans;
 
@@ -1038,27 +1123,32 @@ function simulateRelease(artistProfile, genreName, themeName) {
     dominantGenreWeightBefore,
     fatigueCoreBias,
   );
-  const fanChangeBand = getFanChangeBand(audienceChange.totalFanChange);
-  const fanReaction = buildFanReaction(expectation, audienceChange.totalFanChange, audienceChange);
-  const fansAfter = audienceChange.totalFansAfter;
+  const breakthrough = getBreakthroughOutcome(quality, momentumBefore, fatigue, expectation);
+  const breakthroughFanBonus = breakthrough.triggered ? getBreakthroughFanBonus(quality, expectation) : 0;
+  const audienceChangeAfterBreakthrough = applyBreakthroughBonus(audienceChange, breakthroughFanBonus);
+  const fanChangeBand = getFanChangeBand(audienceChangeAfterBreakthrough.totalFanChange);
+  const fanReaction = buildFanReaction(expectation, audienceChangeAfterBreakthrough.totalFanChange, audienceChangeAfterBreakthrough);
+  const fansAfter = audienceChangeAfterBreakthrough.totalFansAfter;
   const updatedWeights = updateGenreWeights(artistProfile.genreWeights, genreName);
   const updatedSpectrum = updateArtistSpectrum(spectrumBefore, song.finalScore);
   const dominantGenreAfter = getDominantGenre(updatedWeights);
-  const rawMomentumChange = getMomentumChange(fanChangeBand, momentumBefore, 0, audienceChange.totalFanChange);
+  const rawMomentumChange = getMomentumChange(fanChangeBand, momentumBefore, 0, audienceChangeAfterBreakthrough.totalFanChange);
   const momentumChange = getMomentumChange(
     fanChangeBand,
     momentumBefore,
     fatigue.fatigueScore,
-    audienceChange.totalFanChange,
+    audienceChangeAfterBreakthrough.totalFanChange,
   );
-  const momentumAfter = clamp(momentumBefore + momentumChange, MOMENTUM_MIN, MOMENTUM_MAX);
+  const breakthroughMomentumBonus =
+    breakthrough.triggered && momentumBefore >= 1 && momentumBefore + momentumChange < MOMENTUM_MAX ? 1 : 0;
+  const momentumAfter = clamp(momentumBefore + momentumChange + breakthroughMomentumBonus, MOMENTUM_MIN, MOMENTUM_MAX);
   const momentumSuppressedByFatigue = momentumChange < rawMomentumChange;
 
   artistProfile.genreWeights = updatedWeights;
   artistProfile.spectrum = updatedSpectrum;
   artistProfile.fans = fansAfter;
-  artistProfile.coreFans = audienceChange.coreFansAfter;
-  artistProfile.casualFans = audienceChange.casualFansAfter;
+  artistProfile.coreFans = audienceChangeAfterBreakthrough.coreFansAfter;
+  artistProfile.casualFans = audienceChangeAfterBreakthrough.casualFansAfter;
   artistProfile.momentum = momentumAfter;
   artistProfile.releaseHistory.push({
     releaseNumber: artistProfile.releaseHistory.length + 1,
@@ -1068,7 +1158,7 @@ function simulateRelease(artistProfile, genreName, themeName) {
     songScore: song.finalScore,
     colorLabel: descriptor.colorLabel,
     qualityBand: quality.band.label,
-    fanChange: audienceChange.totalFanChange,
+    fanChange: audienceChangeAfterBreakthrough.totalFanChange,
     baseFanChange,
     baseFanChangeBeforeFatigue,
     baseFanChangeBeforeMomentum,
@@ -1085,6 +1175,12 @@ function simulateRelease(artistProfile, genreName, themeName) {
     fatigueLabel: fatigue.label,
     fatigueAdjustment,
     fatigueCoreBias,
+    breakthrough: breakthrough.triggered,
+    breakthroughScore: breakthrough.score,
+    breakthroughBlocked: breakthrough.blocked,
+    breakthroughBlockedReason: breakthrough.blockedReason,
+    breakthroughFanBonus,
+    breakthroughMomentumBonus,
     momentumSuppressedByFatigue,
     dominantGenreWeightBefore,
     momentumBefore,
@@ -1094,10 +1190,10 @@ function simulateRelease(artistProfile, genreName, themeName) {
     fansAfter,
     coreFansBefore,
     casualFansBefore,
-    coreFanChange: audienceChange.coreFanChange,
-    casualFanChange: audienceChange.casualFanChange,
-    coreFansAfter: audienceChange.coreFansAfter,
-    casualFansAfter: audienceChange.casualFansAfter,
+    coreFanChange: audienceChangeAfterBreakthrough.coreFanChange,
+    casualFanChange: audienceChangeAfterBreakthrough.casualFanChange,
+    coreFansAfter: audienceChangeAfterBreakthrough.coreFansAfter,
+    casualFansAfter: audienceChangeAfterBreakthrough.casualFansAfter,
     dominantGenreBefore,
     dominantGenreAfter,
     spectrumBefore,
@@ -1114,7 +1210,7 @@ function simulateRelease(artistProfile, genreName, themeName) {
     dominantGenreBefore,
     spectrumBefore,
     expectation,
-    fanChange: audienceChange.totalFanChange,
+    fanChange: audienceChangeAfterBreakthrough.totalFanChange,
     baseFanChange,
     baseFanChangeBeforeFatigue,
     baseFanChangeBeforeMomentum,
@@ -1131,6 +1227,12 @@ function simulateRelease(artistProfile, genreName, themeName) {
     fatigueLabel: fatigue.label,
     fatigueAdjustment,
     fatigueCoreBias,
+    breakthrough: breakthrough.triggered,
+    breakthroughScore: breakthrough.score,
+    breakthroughBlocked: breakthrough.blocked,
+    breakthroughBlockedReason: breakthrough.blockedReason,
+    breakthroughFanBonus,
+    breakthroughMomentumBonus,
     momentumSuppressedByFatigue,
     dominantGenreWeightBefore,
     momentumBefore,
@@ -1142,10 +1244,10 @@ function simulateRelease(artistProfile, genreName, themeName) {
     fansAfter,
     coreFansBefore,
     casualFansBefore,
-    coreFanChange: audienceChange.coreFanChange,
-    casualFanChange: audienceChange.casualFanChange,
-    coreFansAfter: audienceChange.coreFansAfter,
-    casualFansAfter: audienceChange.casualFansAfter,
+    coreFanChange: audienceChangeAfterBreakthrough.coreFanChange,
+    casualFanChange: audienceChangeAfterBreakthrough.casualFanChange,
+    coreFansAfter: audienceChangeAfterBreakthrough.coreFansAfter,
+    casualFansAfter: audienceChangeAfterBreakthrough.casualFansAfter,
     updatedWeights,
     updatedSpectrum,
     dominantGenreAfter,
@@ -1223,6 +1325,14 @@ function printReleaseResult(result, artistProfile, options = {}) {
     `Freshness: ${result.fatigueLabel} (${formatSigned(result.fatigueAdjustment)}${result.fatigueCoreBias > 0 ? `, +${Math.round(result.fatigueCoreBias * 100)}% core` : ""})`,
   );
   console.log(`Momentum: ${formatSigned(result.momentumBefore)} ${formatSigned(result.momentumAdjustment)} -> ${formatSigned(result.momentumAfter)} (${getMomentumLabel(result.momentumAfter)})`);
+  console.log(`Breakthrough score: ${formatSigned(result.breakthroughScore)}`);
+  console.log(`Breakthrough: ${result.breakthrough ? "yes" : "no"}`);
+  if (result.breakthroughBlocked) {
+    console.log(`Breakthrough blocked by: ${result.breakthroughBlockedReason}`);
+  }
+  if (result.breakthrough) {
+    console.log(`Breakthrough: this release cut through to a wider audience`);
+  }
   console.log(`Fan change band: ${result.fanChangeBand}`);
   console.log(`Fan reaction: ${result.fanReaction}`);
   console.log(`Total fans: ${result.fansAfter}`);
@@ -1255,6 +1365,13 @@ function printReleaseResult(result, artistProfile, options = {}) {
     console.log(`Style repetition detected: ${result.fatigueStyleRepetition ? "yes" : "no"} (${result.fatigueStyleMatches})`);
     console.log(`Fatigue adjustment: ${formatSigned(result.fatigueAdjustment)}`);
     console.log(`Fatigue core-bias adjustment: ${result.fatigueCoreBias > 0 ? `+${Math.round(result.fatigueCoreBias * 100)}% core` : "none"}`);
+    console.log(`Breakthrough score: ${formatSigned(result.breakthroughScore)}`);
+    console.log(`Breakthrough: ${result.breakthrough ? "yes" : "no"}`);
+    if (result.breakthroughBlocked) {
+      console.log(`Breakthrough blocked by: ${result.breakthroughBlockedReason}`);
+    }
+    console.log(`Breakthrough fan bonus: ${formatSigned(result.breakthroughFanBonus)}`);
+    console.log(`Breakthrough momentum bonus: ${formatSigned(result.breakthroughMomentumBonus)}`);
     console.log(`Momentum before release: ${formatSigned(result.momentumBefore)}`);
     console.log(`Core fans before release: ${result.coreFansBefore}`);
     console.log(`Casual fans before release: ${result.casualFansBefore}`);
